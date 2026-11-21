@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tmux Tree</title>
+  <style>
+    :root {
+      --bg: #1c1d20;
+      --bg-elev: #24262b;
+      --bg-hover: rgba(255, 255, 255, 0.06);
+      --bg-active: rgba(82, 148, 226, 0.22);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #e6e8ec;
+      --text-muted: #9aa0ab;
+      --text-dim: #6f7683;
+      --accent: #5aa3ff;
+      --attached: #3ddc84;
+      --work-fg: #5cd6ff;
+      --work-bg: rgba(92, 214, 255, 0.14);
+      --work-border: rgba(92, 214, 255, 0.35);
+      --attn-fg: #ffb547;
+      --attn-bg: rgba(255, 181, 71, 0.16);
+      --attn-border: rgba(255, 181, 71, 0.45);
+      --danger: #ff6b6b;
+      --radius: 6px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f5f7;
+        --bg-elev: #ffffff;
+        --bg-hover: rgba(0, 0, 0, 0.05);
+        --bg-active: rgba(0, 122, 255, 0.14);
+        --border: rgba(0, 0, 0, 0.1);
+        --text: #1c1f24;
+        --text-muted: #5b6370;
+        --text-dim: #8a929e;
+        --accent: #0070f3;
+        --attached: #1a9e52;
+        --work-fg: #0277bd;
+        --work-bg: rgba(2, 119, 189, 0.1);
+        --work-border: rgba(2, 119, 189, 0.3);
+        --attn-fg: #b85d00;
+        --attn-bg: rgba(235, 134, 0, 0.14);
+        --attn-border: rgba(235, 134, 0, 0.42);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 12px;
+      line-height: 1.35;
+      overflow: hidden;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+
+    .header {
+      padding: 8px 8px 6px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+
+    .search-row {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+    }
+
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      padding: 4px 7px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      outline: none;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .search-input:focus {
+      border-color: var(--accent);
+    }
+
+    .icon-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 2px 5px;
+      font-size: 11px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+    }
+
+    .filter-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 6px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 2px 7px;
+      font-size: 10.5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .pill:hover {
+      color: var(--text);
+    }
+
+    .pill.active {
+      border-color: var(--accent);
+      color: var(--text);
+      background: var(--bg-active);
+    }
+
+    .pill.pill-work.active,
+    .pill.pill-work.has-items {
+      color: var(--work-fg);
+      border-color: var(--work-border);
+      background: var(--work-bg);
+    }
+
+    .pill.pill-attn.active,
+    .pill.pill-attn.has-items {
+      color: var(--attn-fg);
+      border-color: var(--attn-border);
+      background: var(--attn-bg);
+    }
+
+    .next-attn-btn {
+      margin-left: auto;
+      border: 1px solid var(--attn-border);
+      background: var(--attn-bg);
+      color: var(--attn-fg);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .next-attn-btn:hover {
+      filter: brightness(1.12);
+    }
+
+    .tree-scroll {
+      flex: 1;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 6px 4px 12px;
+    }
+
+    .banner {
+      margin: 6px 6px 8px;
+      padding: 7px 8px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+
+    .banner.error {
+      border-color: rgba(255, 107, 107, 0.45);
+      color: var(--danger);
+    }
+
+    .empty-state {
+      padding: 24px 12px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 11.5px;
+    }
+
+    .empty-state code {
+      display: inline-block;
+      margin-top: 8px;
+      padding: 4px 7px;
+      border-radius: 4px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text);
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .session-block {
+      margin-bottom: 4px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 24px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      cursor: pointer;
+      position: relative;
+      border-left: 2px solid transparent;
+    }
+
+    .row:hover {
+      background: var(--bg-hover);
+    }
+
+    .row.focused {
+      background: var(--bg-active);
+      border-left-color: var(--accent);
+    }
+
+    .row.session-row {
+      font-weight: 600;
+      padding-left: 4px;
+    }
+
+    .row.session-row.has-attn {
+      border-left-color: var(--attn-fg);
+    }
+
+    .row.session-row.has-work:not(.has-attn) {
+      border-left-color: var(--work-fg);
+    }
+
+    .row.window-row {
+      padding-left: 16px;
+    }
+
+    .row.pane-row {
+      padding-left: 30px;
+      min-height: 22px;
+      color: var(--text-muted);
+    }
+
+    .row.pane-row.focused {
+      color: var(--text);
+    }
+
+    .chevron {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-dim);
+      font-size: 10px;
+      border-radius: 3px;
+    }
+
+    .chevron:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+    }
+
+    .chevron.placeholder {
+      visibility: hidden;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .dot.attached {
+      background: var(--attached);
+    }
+
+    .dot.detached {
+      border: 1.5px solid var(--text-dim);
+      background: transparent;
+    }
+
+    .dot.attn {
+      background: var(--attn-fg);
+      box-shadow: 0 0 0 2px var(--attn-bg);
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+
+    .dot.work {
+      background: var(--work-fg);
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+
+    .dot.idle {
+      background: var(--text-dim);
+      opacity: 0.45;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+
+    .label {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .win-index {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-dim);
+      margin-right: 3px;
+    }
+
+    .pane-cmd {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 0 4px;
+      border-radius: 3px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      flex-shrink: 0;
+      max-width: 68px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+
+    .badge {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      padding: 1px 5px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      white-space: nowrap;
+    }
+
+    .badge.attn {
+      color: var(--attn-fg);
+      background: var(--attn-bg);
+      border: 1px solid var(--attn-border);
+    }
+
+    .badge.work {
+      color: var(--work-fg);
+      background: var(--work-bg);
+      border: 1px solid var(--work-border);
+    }
+
+    .badge.hidden-tag {
+      color: var(--text-dim);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      font-weight: 500;
+    }
+
+    .row-actions {
+      display: none;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+      margin-left: 2px;
+    }
+
+    .row:hover .row-actions {
+      display: inline-flex;
+    }
+
+    .rename-input {
+      flex: 1;
+      min-width: 0;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--accent);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      outline: none;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .footer {
+      padding: 4px 8px;
+      border-top: 1px solid var(--border);
+      font-size: 10px;
+      color: var(--text-dim);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="header">
+      <div class="search-row">
+        <input
+          id="searchInput"
+          class="search-input"
+          type="text"
+          placeholder="Filter sessions, windows, panes..."
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button id="refreshBtn" class="icon-btn" title="Refresh tmux tree">&#8635;</button>
+      </div>
+      <div class="filter-row">
+        <button id="filterAll" class="pill active" data-filter="all">All</button>
+        <button id="filterWork" class="pill pill-work" data-filter="working">Working 0</button>
+        <button id="filterAttn" class="pill pill-attn" data-filter="attention">Attn 0</button>
+        <button id="nextAttnBtn" class="next-attn-btn" style="display:none" title="Jump to oldest unread session/window">
+          Next Attn
+        </button>
+      </div>
+    </div>
+
+    <div id="treeContainer" class="tree-scroll"></div>
+
+    <div class="footer">
+      <span id="statusText">Connecting...</span>
+      <span id="sourceBadge"></span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = "iterm2_tmux_tree_collapsed_v1";
+      let snapshot = null;
+      let statusFilter = "all"; // "all" | "working" | "attention"
+      let searchQuery = "";
+      let editingTarget = null; // { type, id, connection_id, value }
+      let errorToast = "";
+      let sse = null;
+      let fallbackTimer = null;
+
+      function loadCollapsed() {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+          return new Set(Array.isArray(parsed) ? parsed : []);
+        } catch (_) {
+          return new Set();
+        }
+      }
+
+      const collapsed = loadCollapsed();
+
+      function saveCollapsed() {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(collapsed)));
+        } catch (_) {}
+      }
+
+      function toggleCollapse(key) {
+        if (collapsed.has(key)) {
+          collapsed.delete(key);
+        } else {
+          collapsed.add(key);
+        }
+        saveCollapsed();
+        render();
+      }
+
+      async function sendAction(payload) {
+        errorToast = "";
+        try {
+          const res = await fetch("/api/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!data.ok && data.error) {
+            errorToast = data.error;
+            render();
+          }
+          return data;
+        } catch (err) {
+          errorToast = String(err);
+          render();
+          return { ok: false, error: String(err) };
+        }
+      }
+
+      function blurActiveControl() {
+        if (document.activeElement && document.activeElement !== document.body) {
+          document.activeElement.blur();
+        }
+      }
+
+      function matchesQuery(text, q) {
+        if (!q) return true;
+        return (text || "").toLowerCase().includes(q);
+      }
+
+      function filterSessions(sessions) {
+        const q = searchQuery.trim().toLowerCase();
+        const filtered = [];
+
+        for (const sess of sessions) {
+          if (statusFilter === "working" && sess.working_count <= 0) continue;
+          if (statusFilter === "attention" && sess.attention_count <= 0) continue;
+
+          const sessMatch = matchesQuery(sess.name, q) || matchesQuery(sess.session_id, q);
+          const matchingWindows = [];
+
+          for (const win of sess.windows || []) {
+            if (statusFilter === "working" && win.working_count <= 0) continue;
+            if (statusFilter === "attention" && win.attention_count <= 0) continue;
+
+            const winMatch =
+              sessMatch ||
+              matchesQuery(win.name, q) ||
+              matchesQuery(String(win.window_index), q);
+
+            const matchingPanes = (win.panes || []).filter((pane) => {
+              if (statusFilter === "working" && pane.status !== "working") {
+                return winMatch && !q;
+              }
+              if (statusFilter === "attention" && pane.status !== "attention") {
+                return win.attention_count > 0 && !q;
+              }
+              if (winMatch) return true;
+              return (
+                matchesQuery(pane.command, q) ||
+                matchesQuery(pane.display_title, q) ||
+                matchesQuery(pane.title, q) ||
+                matchesQuery(pane.path, q) ||
+                matchesQuery(pane.pane_id, q)
+              );
+            });
+
+            if (winMatch || matchingPanes.length > 0) {
+              matchingWindows.push({
+                ...win,
+                panes: q ? (matchingPanes.length > 0 ? matchingPanes : win.panes) : win.panes,
+              });
+            }
+          }
+
+          if (matchingWindows.length > 0 || (sessMatch && statusFilter === "all")) {
+            filtered.push({ ...sess, windows: matchingWindows });
+          }
+        }
+        return filtered;
+      }
+
+      function makeBadge(text, cls, title) {
+        const el = document.createElement("span");
+        el.className = "badge " + cls;
+        el.textContent = text;
+        if (title) el.title = title;
+        return el;
+      }
+
+      function makeActionBtn(label, title, onClick) {
+        const btn = document.createElement("button");
+        btn.className = "icon-btn";
+        btn.type = "button";
+        btn.textContent = label;
+        btn.title = title;
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onClick(ev);
+        });
+        return btn;
+      }
+
+      function renderInlineRename(rowEl, initialValue, onCommit) {
+        const input = document.createElement("input");
+        input.className = "rename-input";
+        input.type = "text";
+        input.value = initialValue;
+
+        let committed = false;
+        const finish = (save) => {
+          if (committed) return;
+          committed = true;
+          const nextVal = input.value.trim();
+          editingTarget = null;
+          if (save && nextVal && nextVal !== initialValue) {
+            onCommit(nextVal);
+          } else {
+            render();
+          }
+        };
+
+        input.addEventListener("click", (e) => e.stopPropagation());
+        input.addEventListener("keydown", (e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") {
+            finish(true);
+          } else if (e.key === "Escape") {
+            finish(false);
+          }
+        });
+        input.addEventListener("blur", () => finish(false));
+
+        rowEl.appendChild(input);
+        setTimeout(() => {
+          input.focus();
+          input.select();
+        }, 0);
+      }
+
+      function render() {
+        const container = document.getElementById("treeContainer");
+        const filterWork = document.getElementById("filterWork");
+        const filterAttn = document.getElementById("filterAttn");
+        const filterAll = document.getElementById("filterAll");
+        const nextAttnBtn = document.getElementById("nextAttnBtn");
+        const statusText = document.getElementById("statusText");
+        const sourceBadge = document.getElementById("sourceBadge");
+
+        const workSessions = snapshot ? snapshot.working_sessions || 0 : 0;
+        const attnSessions = snapshot ? snapshot.attention_sessions || 0 : 0;
+        const totalAttnWin = snapshot ? snapshot.total_attention_windows || 0 : 0;
+
+        filterAll.textContent = snapshot ? `All (${snapshot.total_sessions || 0})` : "All";
+        filterWork.textContent = `Working ${workSessions}`;
+        filterAttn.textContent = `Attn ${attnSessions}`;
+
+        filterAll.classList.toggle("active", statusFilter === "all");
+        filterWork.classList.toggle("active", statusFilter === "working");
+        filterWork.classList.toggle("has-items", workSessions > 0);
+        filterAttn.classList.toggle("active", statusFilter === "attention");
+        filterAttn.classList.toggle("has-items", attnSessions > 0);
+
+        nextAttnBtn.style.display = totalAttnWin > 0 ? "inline-flex" : "none";
+        if (totalAttnWin > 0) {
+          nextAttnBtn.textContent = `Next Attn (${totalAttnWin})`;
+        }
+
+        if (!snapshot) {
+          statusText.textContent = "Connecting...";
+          sourceBadge.textContent = "";
+          container.innerHTML = '<div class="empty-state">Loading tmux sessions...</div>';
+          return;
+        }
+
+        statusText.textContent = `${snapshot.total_sessions} session${snapshot.total_sessions === 1 ? "" : "s"}`;
+        sourceBadge.textContent =
+          snapshot.source === "tmux-cc"
+            ? "tmux -CC"
+            : snapshot.source === "local-cli"
+              ? "local tmux"
+              : "idle";
+
+        container.innerHTML = "";
+
+        if (errorToast) {
+          const errDiv = document.createElement("div");
+          errDiv.className = "banner error";
+          errDiv.textContent = errorToast;
+          container.appendChild(errDiv);
+        }
+
+        if (snapshot.message) {
+          const msgDiv = document.createElement("div");
+          msgDiv.className = "banner";
+          msgDiv.textContent = snapshot.message;
+          container.appendChild(msgDiv);
+        }
+
+        const sessions = filterSessions(snapshot.sessions || []);
+        if (sessions.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          if ((snapshot.sessions || []).length === 0) {
+            empty.innerHTML =
+              "No tmux sessions found.<br/>Start a control-mode session in iTerm2:<br/><code>tmux -CC new -A -s main</code>";
+          } else {
+            empty.textContent = "No sessions match the current filter.";
+          }
+          container.appendChild(empty);
+          return;
+        }
+
+        const forceExpand = Boolean(searchQuery.trim()) || statusFilter !== "all";
+
+        for (const sess of sessions) {
+          const sessBlock = document.createElement("div");
+          sessBlock.className = "session-block";
+
+          const sessKey = `s:${sess.connection_id || ""}:${sess.session_id}`;
+          const sessCollapsed = !forceExpand && collapsed.has(sessKey);
+
+          const sessRow = document.createElement("div");
+          sessRow.className = "row session-row";
+          if (sess.attention_count > 0) sessRow.classList.add("has-attn");
+          if (sess.working_count > 0) sessRow.classList.add("has-work");
+          sessRow.title = `Session ${sess.name} (${sess.session_id})${sess.iterm_attached ? " — attached in iTerm2" : " — click to switch"}`;
+
+          const chevron = document.createElement("span");
+          chevron.className = "chevron";
+          chevron.textContent = sessCollapsed ? "▸" : "▾";
+          chevron.addEventListener("click", (e) => {
+            e.stopPropagation();
+            toggleCollapse(sessKey);
+          });
+          sessRow.appendChild(chevron);
+
+          const dot = document.createElement("span");
+          dot.className = "dot " + (sess.iterm_attached ? "attached" : "detached");
+          sessRow.appendChild(dot);
+
+          const isEditingSession =
+            editingTarget &&
+            editingTarget.type === "session" &&
+            editingTarget.id === sess.session_id &&
+            editingTarget.connection_id === (sess.connection_id || null);
+
+          if (isEditingSession) {
+            renderInlineRename(sessRow, sess.name, (newName) => {
+              sendAction({
+                action: "rename",
+                connection_id: sess.connection_id,
+                target_type: "session",
+                target_id: sess.session_id,
+                new_name: newName,
+              });
+            });
+          } else {
+            const label = document.createElement("span");
+            label.className = "label";
+            label.textContent = sess.name;
+            sessRow.appendChild(label);
+
+            const badges = document.createElement("span");
+            badges.className = "badges";
+            if (sess.attention_count > 0) {
+              badges.appendChild(
+                makeBadge(
+                  `ATTN ${sess.attention_count}`,
+                  "attn",
+                  `${sess.attention_count} window(s) need attention`
+                )
+              );
+            }
+            if (sess.working_count > 0) {
+              badges.appendChild(
+                makeBadge(
+                  `WORK ${sess.working_count}`,
+                  "work",
+                  `${sess.working_count} active working pane(s)`
+                )
+              );
+            }
+            if (badges.childNodes.length > 0) {
+              sessRow.appendChild(badges);
+            }
+
+            const actions = document.createElement("span");
+            actions.className = "row-actions";
+            actions.appendChild(
+              makeActionBtn("+", "New window in session", () => {
+                sendAction({
+                  action: "new_window",
+                  connection_id: sess.connection_id,
+                  session_id: sess.session_id,
+                });
+              })
+            );
+            actions.appendChild(
+              makeActionBtn("✎", "Rename session", () => {
+                editingTarget = {
+                  type: "session",
+                  id: sess.session_id,
+                  connection_id: sess.connection_id || null,
+                };
+                render();
+              })
+            );
+            sessRow.appendChild(actions);
+          }
+
+          sessRow.addEventListener("dblclick", (e) => {
+            e.stopPropagation();
+            editingTarget = {
+              type: "session",
+              id: sess.session_id,
+              connection_id: sess.connection_id || null,
+            };
+            render();
+          });
+
+          sessRow.addEventListener("click", () => {
+            if (isEditingSession) return;
+            blurActiveControl();
+            const activeWin =
+              (sess.windows || []).find((w) => w.tmux_active) || (sess.windows || [])[0];
+            sendAction({
+              action: "activate",
+              connection_id: sess.connection_id,
+              session_id: sess.session_id,
+              window_id: activeWin ? activeWin.window_id : null,
+              pane_id: null,
+            });
+          });
+
+          sessBlock.appendChild(sessRow);
+
+          if (!sessCollapsed) {
+            for (const win of sess.windows || []) {
+              const winKey = `w:${sess.connection_id || ""}:${sess.session_id}:${win.window_id}`;
+              const panes = win.panes || [];
+              const hasMultiplePanes = panes.length > 1;
+              const winCollapsed = !forceExpand && collapsed.has(winKey);
+              const winFocused = panes.some((p) => p.iterm_focused);
+
+              const winRow = document.createElement("div");
+              winRow.className = "row window-row";
+              if (winFocused && winCollapsed) winRow.classList.add("focused");
+              winRow.title = `Window ${win.window_index}: ${win.name} (${win.window_id})${win.iterm_visible ? "" : " — hidden from tab bar"}`;
+
+              const winChev = document.createElement("span");
+              winChev.className = "chevron" + (panes.length === 0 ? " placeholder" : "");
+              winChev.textContent = winCollapsed ? "▸" : "▾";
+              winChev.addEventListener("click", (e) => {
+                e.stopPropagation();
+                toggleCollapse(winKey);
+              });
+              winRow.appendChild(winChev);
+
+              const winDot = document.createElement("span");
+              if (win.status === "attention") {
+                winDot.className = "dot attn";
+              } else if (win.status === "working") {
+                winDot.className = "dot work";
+              } else {
+                winDot.className = "dot idle";
+              }
+              winRow.appendChild(winDot);
+
+              const isEditingWin =
+                editingTarget &&
+                editingTarget.type === "window" &&
+                editingTarget.id === win.window_id &&
+                editingTarget.connection_id === (sess.connection_id || null);
+
+              if (isEditingWin) {
+                renderInlineRename(winRow, win.name, (newName) => {
+                  sendAction({
+                    action: "rename",
+                    connection_id: sess.connection_id,
+                    target_type: "window",
+                    target_id: win.window_id,
+                    new_name: newName,
+                  });
+                });
+              } else {
+                const winLabel = document.createElement("span");
+                winLabel.className = "label";
+                const idxSpan = document.createElement("span");
+                idxSpan.className = "win-index";
+                idxSpan.textContent = `${win.window_index}:`;
+                winLabel.appendChild(idxSpan);
+                winLabel.appendChild(document.createTextNode(win.name));
+                winRow.appendChild(winLabel);
+
+                const winBadges = document.createElement("span");
+                winBadges.className = "badges";
+                if (sess.iterm_attached && !win.iterm_visible) {
+                  winBadges.appendChild(
+                    makeBadge("hidden", "hidden-tag", "Window is hidden from the iTerm2 tab bar")
+                  );
+                }
+                if (win.attention_count > 0) {
+                  winBadges.appendChild(makeBadge("ATTN", "attn", "Needs attention"));
+                } else if (win.working_count > 0 && (winCollapsed || !hasMultiplePanes)) {
+                  winBadges.appendChild(makeBadge("WORK", "work", "Running task"));
+                }
+                if (winBadges.childNodes.length > 0) {
+                  winRow.appendChild(winBadges);
+                }
+
+                const winActions = document.createElement("span");
+                winActions.className = "row-actions";
+                if (sess.iterm_attached) {
+                  winActions.appendChild(
+                    makeActionBtn(
+                      win.iterm_visible ? "◉" : "◎",
+                      win.iterm_visible ? "Hide tab from tab bar" : "Show tab in tab bar",
+                      () => {
+                        sendAction({
+                          action: "toggle_visibility",
+                          connection_id: sess.connection_id,
+                          window_id: win.window_id,
+                          visible: !win.iterm_visible,
+                        });
+                      }
+                    )
+                  );
+                }
+                winActions.appendChild(
+                  makeActionBtn("✎", "Rename window", () => {
+                    editingTarget = {
+                      type: "window",
+                      id: win.window_id,
+                      connection_id: sess.connection_id || null,
+                    };
+                    render();
+                  })
+                );
+                winRow.appendChild(winActions);
+              }
+
+              winRow.addEventListener("dblclick", (e) => {
+                e.stopPropagation();
+                editingTarget = {
+                  type: "window",
+                  id: win.window_id,
+                  connection_id: sess.connection_id || null,
+                };
+                render();
+              });
+
+              winRow.addEventListener("click", () => {
+                if (isEditingWin) return;
+                blurActiveControl();
+                sendAction({
+                  action: "activate",
+                  connection_id: sess.connection_id,
+                  session_id: sess.session_id,
+                  window_id: win.window_id,
+                  pane_id: null,
+                });
+              });
+
+              sessBlock.appendChild(winRow);
+
+              if (!winCollapsed) {
+                for (const pane of panes) {
+                  const paneRow = document.createElement("div");
+                  paneRow.className = "row pane-row";
+                  if (pane.iterm_focused) paneRow.classList.add("focused");
+                  const tooltipParts = [
+                    `Pane ${pane.pane_id} (${pane.command || "shell"})`,
+                    pane.path ? `Path: ${pane.path}` : "",
+                    pane.title ? `Title: ${pane.title}` : "",
+                    pane.status_reason ? `State: ${pane.status_reason}` : "",
+                  ].filter(Boolean);
+                  paneRow.title = tooltipParts.join("\n");
+
+                  const paneDot = document.createElement("span");
+                  if (pane.status === "attention") {
+                    paneDot.className = "dot attn";
+                  } else if (pane.status === "working") {
+                    paneDot.className = "dot work";
+                  } else {
+                    paneDot.className = "dot idle";
+                  }
+                  paneRow.appendChild(paneDot);
+
+                  const cmdBadge = document.createElement("span");
+                  cmdBadge.className = "pane-cmd";
+                  cmdBadge.textContent = pane.command || pane.pane_id;
+                  paneRow.appendChild(cmdBadge);
+
+                  const paneLabel = document.createElement("span");
+                  paneLabel.className = "label";
+                  paneLabel.textContent = pane.display_title || pane.pane_id;
+                  paneRow.appendChild(paneLabel);
+
+                  paneRow.addEventListener("click", () => {
+                    blurActiveControl();
+                    sendAction({
+                      action: "activate",
+                      connection_id: sess.connection_id,
+                      session_id: sess.session_id,
+                      window_id: win.window_id,
+                      pane_id: pane.pane_id,
+                    });
+                  });
+
+                  sessBlock.appendChild(paneRow);
+                }
+              }
+            }
+          }
+
+          container.appendChild(sessBlock);
+        }
+      }
+
+      async function fetchTreeOnce() {
+        try {
+          const res = await fetch("/api/tree", { cache: "no-store" });
+          if (!res.ok) return;
+          snapshot = await res.json();
+          if (!editingTarget) render();
+        } catch (_) {}
+      }
+
+      function connectEvents() {
+        if (sse) {
+          try { sse.close(); } catch (_) {}
+          sse = null;
+        }
+        try {
+          sse = new EventSource("/api/events");
+          sse.onmessage = (ev) => {
+            try {
+              snapshot = JSON.parse(ev.data);
+              if (!editingTarget) render();
+            } catch (_) {}
+          };
+          sse.onerror = () => {
+            if (sse) {
+              sse.close();
+              sse = null;
+            }
+            if (!fallbackTimer) {
+              fallbackTimer = setTimeout(() => {
+                fallbackTimer = null;
+                fetchTreeOnce();
+                connectEvents();
+              }, 2000);
+            }
+          };
+        } catch (_) {
+          fetchTreeOnce();
+        }
+      }
+
+      document.getElementById("searchInput").addEventListener("input", (e) => {
+        searchQuery = e.target.value || "";
+        render();
+      });
+
+      document.getElementById("searchInput").addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.target.value = "";
+          searchQuery = "";
+          blurActiveControl();
+          render();
+        }
+      });
+
+      document.getElementById("refreshBtn").addEventListener("click", () => {
+        blurActiveControl();
+        sendAction({ action: "refresh" });
+      });
+
+      for (const id of ["filterAll", "filterWork", "filterAttn"]) {
+        document.getElementById(id).addEventListener("click", (e) => {
+          statusFilter = e.currentTarget.dataset.filter;
+          blurActiveControl();
+          render();
+        });
+      }
+
+      document.getElementById("nextAttnBtn").addEventListener("click", () => {
+        blurActiveControl();
+        sendAction({ action: "next_attention" });
+      });
+
+      fetchTreeOnce();
+      connectEvents();
+    })();
+  </script>
+</body>
+</html>

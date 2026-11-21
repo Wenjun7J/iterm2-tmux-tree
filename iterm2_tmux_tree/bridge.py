@@ -1,0 +1,674 @@
+"""Bridge between iTerm2 Python API (`tmux -CC`) and the tmux session tree."""
+
+from __future__ import annotations
+
+import asyncio
+import shlex
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from .local_tmux import query_local_tmux_lines, run_local_tmux
+from .models import NodeStatus, SessionNode, TreeSnapshot
+from .parser import (
+    LIST_PANES_FORMAT,
+    SEP,
+    build_tree_snapshot,
+    normalize_pane_id,
+    normalize_session_id,
+    normalize_window_id,
+)
+
+try:
+    import iterm2 as _default_iterm2
+except ImportError:  # Allows running unit tests outside iTerm2's bundled runtime.
+    _default_iterm2 = None
+
+
+def quote_tmux_arg(value: str) -> str:
+    """Safely double-quote an argument for tmux's internal command parser."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+    return f'"{escaped}"'
+
+
+@dataclass
+class _ItermState:
+    """Live mapping of native iTerm2 windows, tabs, and sessions."""
+
+    visible_tabs: Dict[Tuple[Optional[str], str], Any]
+    tab_ids: Dict[Tuple[Optional[str], str], str]
+    pane_sessions: Dict[Tuple[Optional[str], str], Any]
+    pane_info: Dict[Tuple[Optional[str], str], Tuple[str, bool]]
+    focused_session_id: Optional[str]
+
+
+class TmuxTreeBridge:
+    """Queries tmux state over `-CC` (or local CLI) and drives native iTerm2 navigation."""
+
+    def __init__(
+        self,
+        connection: Any,
+        *,
+        iterm2_module: Any = None,
+        local_query_fn: Optional[Callable[[], Any]] = None,
+        local_run_fn: Optional[Callable[[List[str]], Any]] = None,
+    ) -> None:
+        self.connection = connection
+        self._iterm2 = iterm2_module if iterm2_module is not None else _default_iterm2
+        self._local_query_fn = local_query_fn or query_local_tmux_lines
+        self._local_run_fn = local_run_fn or run_local_tmux
+        self._last_bell_counts: Dict[str, int] = {}
+        self._unread_panes: Set[Tuple[Optional[str], str]] = set()
+        self._conn_meta_cache: Dict[str, Tuple[str, str, str]] = {}
+        self._last_snapshot: Optional[TreeSnapshot] = None
+
+    @property
+    def last_snapshot(self) -> Optional[TreeSnapshot]:
+        return self._last_snapshot
+
+    async def _get_app(self) -> Any:
+        return await self._iterm2.async_get_app(self.connection)
+
+    async def _get_tmux_connections(self) -> List[Any]:
+        conns = await self._iterm2.async_get_tmux_connections(self.connection)
+        return list(conns or [])
+
+    @staticmethod
+    def _iter_windows(app: Any) -> List[Any]:
+        windows = getattr(app, "terminal_windows", None)
+        if windows is None:
+            windows = getattr(app, "windows", None)
+        return list(windows or [])
+
+    @staticmethod
+    def _current_window(app: Any) -> Any:
+        win = getattr(app, "current_terminal_window", None)
+        if win is None:
+            win = getattr(app, "current_window", None)
+        return win
+
+    async def _scan_iterm_state(self, app: Any) -> _ItermState:
+        """Scan open iTerm2 tabs/panes and update per-pane unread bell deltas."""
+        visible_tabs: Dict[Tuple[Optional[str], str], Any] = {}
+        tab_ids: Dict[Tuple[Optional[str], str], str] = {}
+        pane_sessions: Dict[Tuple[Optional[str], str], Any] = {}
+        pane_info: Dict[Tuple[Optional[str], str], Tuple[str, bool]] = {}
+
+        focused_session_id: Optional[str] = None
+        current_win = self._current_window(app)
+        if current_win is not None:
+            current_tab = getattr(current_win, "current_tab", None)
+            if current_tab is not None:
+                current_sess = getattr(current_tab, "current_session", None)
+                if current_sess is not None:
+                    focused_session_id = getattr(current_sess, "session_id", None)
+
+        seen_iterm_sessions: Set[str] = set()
+        seen_pane_keys: Set[Tuple[Optional[str], str]] = set()
+
+        for window in self._iter_windows(app):
+            for tab in getattr(window, "tabs", []) or []:
+                conn_id = getattr(tab, "tmux_connection_id", None) or None
+                norm_win = normalize_window_id(getattr(tab, "tmux_window_id", None))
+                tab_id = getattr(tab, "tab_id", None)
+                if norm_win and tab_id:
+                    visible_tabs[(conn_id, norm_win)] = tab
+                    tab_ids[(conn_id, norm_win)] = tab_id
+                    if conn_id is not None and (None, norm_win) not in visible_tabs:
+                        visible_tabs[(None, norm_win)] = tab
+                        tab_ids[(None, norm_win)] = tab_id
+
+                for session in getattr(tab, "sessions", []) or []:
+                    sess_id = getattr(session, "session_id", None)
+                    if not sess_id:
+                        continue
+                    seen_iterm_sessions.add(sess_id)
+                    is_focused = sess_id == focused_session_id
+
+                    try:
+                        raw_pane = await session.async_get_variable("tmuxWindowPane")
+                    except Exception:
+                        raw_pane = None
+                    norm_pane = normalize_pane_id(raw_pane)
+
+                    if norm_pane:
+                        pane_key = (conn_id, norm_pane)
+                        seen_pane_keys.add(pane_key)
+                        pane_sessions[pane_key] = session
+                        pane_info[pane_key] = (sess_id, is_focused)
+                        if conn_id is not None and (None, norm_pane) not in pane_sessions:
+                            pane_sessions[(None, norm_pane)] = session
+                            pane_info[(None, norm_pane)] = (sess_id, is_focused)
+
+                        try:
+                            raw_bell = await session.async_get_variable("bellCount")
+                            bell_count = int(raw_bell) if raw_bell is not None else 0
+                        except (TypeError, ValueError, Exception):
+                            bell_count = 0
+
+                        prev_bell = self._last_bell_counts.get(sess_id)
+                        self._last_bell_counts[sess_id] = bell_count
+                        if is_focused:
+                            self._unread_panes.discard(pane_key)
+                            self._unread_panes.discard((None, norm_pane))
+                        elif prev_bell is not None and bell_count > prev_bell:
+                            self._unread_panes.add(pane_key)
+
+        # Prune closed iTerm2 sessions from bell tracking.
+        for stale_id in list(self._last_bell_counts):
+            if stale_id not in seen_iterm_sessions:
+                del self._last_bell_counts[stale_id]
+
+        # Keep unread markers only for panes still tracked or in background sessions.
+        if seen_pane_keys:
+            # Focused panes were already discarded above; keep background unread markers intact.
+            pass
+
+        return _ItermState(
+            visible_tabs=visible_tabs,
+            tab_ids=tab_ids,
+            pane_sessions=pane_sessions,
+            pane_info=pane_info,
+            focused_session_id=focused_session_id,
+        )
+
+    async def _query_connection_identity(self, tmux_conn: Any) -> Tuple[str, Optional[str], str]:
+        """Return `(server_key, attached_session_id, client_name)` for a `TmuxConnection`."""
+        conn_id = getattr(tmux_conn, "connection_id", "") or ""
+        fmt = SEP.join(("#{pid}", "#{socket_path}", "#{session_id}", "#{client_name}"))
+        try:
+            raw = await tmux_conn.async_send_command(f"display-message -p '{fmt}'")
+        except Exception:
+            return (f"conn:{conn_id}", None, "")
+
+        line = (raw or "").strip().splitlines()[0] if raw and raw.strip() else ""
+        parts = line.split(SEP)
+        if len(parts) < 4:
+            return (f"conn:{conn_id}", None, "")
+        server_pid, socket_path, raw_sess, client_name = (p.strip() for p in parts[:4])
+        server_key = f"{server_pid}:{socket_path}" if (server_pid or socket_path) else f"conn:{conn_id}"
+        sess_id = normalize_session_id(raw_sess)
+        self._conn_meta_cache[conn_id] = (server_key, sess_id or "", client_name)
+        return (server_key, sess_id, client_name)
+
+    async def collect_snapshot(self) -> TreeSnapshot:
+        """Build a complete live `TreeSnapshot` across active `-CC` connections or local tmux."""
+        app = await self._get_app()
+        iterm_state = await self._scan_iterm_state(app)
+        tmux_conns = await self._get_tmux_connections()
+
+        if tmux_conns:
+            snapshot = await self._collect_from_tmux_connections(tmux_conns, iterm_state)
+            self._last_snapshot = snapshot
+            return snapshot
+
+        # Fallback to local tmux CLI so detached local sessions can be attached in 1 click.
+        local_lines = await self._local_query_fn()
+        if local_lines:
+            snapshot = build_tree_snapshot(
+                local_lines,
+                source="local-cli",
+                message="Local tmux sessions detected (detached). Click any item to attach via tmux -CC.",
+            )
+        else:
+            snapshot = TreeSnapshot(
+                source="none",
+                timestamp=time.time(),
+                message="No active tmux -CC connection or local tmux session found. Run `tmux -CC new -A -s main`.",
+            )
+        self._last_snapshot = snapshot
+        return snapshot
+
+    async def _collect_from_tmux_connections(
+        self,
+        tmux_conns: List[Any],
+        iterm_state: _ItermState,
+    ) -> TreeSnapshot:
+        # Group connections by underlying tmux server so each server is listed once,
+        # while distinct servers (e.g., local + SSH remote) are both rendered.
+        servers: Dict[str, Dict[str, Any]] = {}
+        all_conn_ids: List[str] = []
+
+        for conn in tmux_conns:
+            conn_id = getattr(conn, "connection_id", "") or ""
+            if conn_id:
+                all_conn_ids.append(conn_id)
+            server_key, attached_sess, _client_name = await self._query_connection_identity(conn)
+            entry = servers.get(server_key)
+            if entry is None:
+                entry = {
+                    "primary_conn": conn,
+                    "primary_conn_id": conn_id,
+                    "attached_sessions": {},
+                }
+                servers[server_key] = entry
+            if attached_sess and conn_id:
+                entry["attached_sessions"][attached_sess] = conn_id
+
+        combined_sessions: List[SessionNode] = []
+        working_sessions = 0
+        attention_sessions = 0
+        total_attention_windows = 0
+        errors: List[str] = []
+
+        for entry in servers.values():
+            conn = entry["primary_conn"]
+            primary_conn_id = entry["primary_conn_id"]
+            attached_map: Dict[str, str] = entry["attached_sessions"]
+
+            try:
+                raw_panes = await conn.async_send_command(
+                    f"list-panes -a -F '{LIST_PANES_FORMAT}'"
+                )
+            except Exception as exc:
+                errors.append(f"{primary_conn_id or 'tmux'}: {exc}")
+                continue
+
+            lines = [ln for ln in (raw_panes or "").splitlines() if ln.strip()]
+            sub = build_tree_snapshot(
+                lines,
+                source="tmux-cc",
+                connection_id=primary_conn_id or None,
+                attached_session_map=attached_map,
+                visible_tabs=iterm_state.tab_ids,
+                pane_to_iterm=iterm_state.pane_info,
+                unread_panes=self._unread_panes,
+            )
+            combined_sessions.extend(sub.sessions)
+            working_sessions += sub.working_sessions
+            attention_sessions += sub.attention_sessions
+            total_attention_windows += sub.total_attention_windows
+
+        combined_sessions.sort(
+            key=lambda s: (
+                not s.iterm_attached,
+                not s.attached,
+                s.attention_count == 0,
+                s.working_count == 0,
+                s.name.lower(),
+                s.session_id,
+            )
+        )
+
+        msg = "; ".join(errors) if errors and not combined_sessions else ""
+        return TreeSnapshot(
+            source="tmux-cc",
+            connection_ids=all_conn_ids,
+            total_sessions=len(combined_sessions),
+            working_sessions=working_sessions,
+            attention_sessions=attention_sessions,
+            total_attention_windows=total_attention_windows,
+            sessions=combined_sessions,
+            timestamp=time.time(),
+            message=msg,
+        )
+
+    async def _find_connection(self, connection_id: Optional[str]) -> Optional[Any]:
+        conns = await self._get_tmux_connections()
+        if not conns:
+            return None
+        if connection_id:
+            for conn in conns:
+                if getattr(conn, "connection_id", None) == connection_id:
+                    return conn
+        return conns[0]
+
+    async def _set_window_visible(self, tmux_conn: Any, window_id: str, visible: bool) -> None:
+        """Toggle tmux window tab visibility in iTerm2, handling `@1` vs `1` ID formats."""
+        norm = normalize_window_id(window_id) or window_id
+        candidates = [norm]
+        if norm.startswith("@"):
+            candidates.append(norm[1:])
+        last_err: Optional[Exception] = None
+        for candidate in candidates:
+            try:
+                await tmux_conn.async_set_tmux_window_visible(candidate, visible)
+                return
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+
+    async def _wait_for_target(
+        self,
+        conn_id: Optional[str],
+        window_id: Optional[str],
+        pane_id: Optional[str],
+        *,
+        timeout: float = 1.5,
+        interval: float = 0.05,
+        reveal_conn: Optional[Any] = None,
+    ) -> Tuple[Optional[Any], Optional[Any]]:
+        """Poll iTerm2 until the requested tmux tab/pane materializes."""
+        norm_win = normalize_window_id(window_id)
+        norm_pane = normalize_pane_id(pane_id)
+        deadline = time.monotonic() + timeout
+        revealed = False
+
+        while True:
+            app = await self._get_app()
+            state = await self._scan_iterm_state(app)
+
+            tab = None
+            if norm_win:
+                tab = state.visible_tabs.get((conn_id, norm_win)) or state.visible_tabs.get(
+                    (None, norm_win)
+                )
+            session = None
+            if norm_pane:
+                session = state.pane_sessions.get((conn_id, norm_pane)) or state.pane_sessions.get(
+                    (None, norm_pane)
+                )
+
+            if session is not None or (norm_pane is None and tab is not None):
+                return tab, session
+
+            if (
+                reveal_conn is not None
+                and norm_win
+                and not revealed
+                and (deadline - time.monotonic()) < (timeout - 0.35)
+            ):
+                revealed = True
+                try:
+                    await self._set_window_visible(reveal_conn, norm_win, True)
+                except Exception:
+                    pass
+
+            if time.monotonic() >= deadline:
+                return tab, session
+            await asyncio.sleep(interval)
+
+    async def activate_target(
+        self,
+        *,
+        connection_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        window_id: Optional[str] = None,
+        pane_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Focus a tmux session, window, or specific split pane natively inside iTerm2."""
+        norm_sess = normalize_session_id(session_id) or session_id
+        norm_win = normalize_window_id(window_id)
+        norm_pane = normalize_pane_id(pane_id)
+
+        tmux_conns = await self._get_tmux_connections()
+        if not tmux_conns:
+            return await self._bootstrap_local_attach(norm_sess, norm_win, norm_pane)
+
+        # Prefer a connection already attached to `norm_sess`, otherwise the requested/first conn.
+        target_conn: Optional[Any] = None
+        attached_sess_for_conn: Optional[str] = None
+        client_name_for_conn: str = ""
+
+        for conn in tmux_conns:
+            _srv, attached_sess, client_name = await self._query_connection_identity(conn)
+            if norm_sess and attached_sess == norm_sess:
+                target_conn = conn
+                attached_sess_for_conn = attached_sess
+                client_name_for_conn = client_name
+                break
+
+        if target_conn is None:
+            target_conn = await self._find_connection(connection_id)
+            if target_conn is not None:
+                _srv, attached_sess_for_conn, client_name_for_conn = (
+                    await self._query_connection_identity(target_conn)
+                )
+
+        if target_conn is None:
+            return {"ok": False, "error": "No active tmux -CC connection available."}
+
+        conn_id = getattr(target_conn, "connection_id", None)
+
+        # Mode 2: Different session on the same tmux server -> switch-client in place.
+        if norm_sess and attached_sess_for_conn and norm_sess != attached_sess_for_conn:
+            switch_cmd = (
+                f"switch-client -c {quote_tmux_arg(client_name_for_conn)} -t {norm_sess}"
+                if client_name_for_conn
+                else f"switch-client -t {norm_sess}"
+            )
+            await target_conn.async_send_command(switch_cmd)
+            if norm_win:
+                try:
+                    await target_conn.async_send_command(
+                        f"select-window -t {norm_sess}:{norm_win}"
+                    )
+                except Exception:
+                    pass
+            if norm_pane:
+                try:
+                    await target_conn.async_send_command(f"select-pane -t {norm_pane}")
+                except Exception:
+                    pass
+
+            tab, session = await self._wait_for_target(
+                conn_id,
+                norm_win,
+                norm_pane,
+                timeout=2.0,
+                interval=0.06,
+                reveal_conn=target_conn,
+            )
+            await self._focus_and_ack(target_conn, conn_id, tab, session, norm_win, norm_pane)
+            return {"ok": True, "mode": "switch-client"}
+
+        # Mode 1: Already attached to the target session.
+        app = await self._get_app()
+        state = await self._scan_iterm_state(app)
+
+        tab = (
+            (state.visible_tabs.get((conn_id, norm_win)) or state.visible_tabs.get((None, norm_win)))
+            if norm_win
+            else None
+        )
+        session = (
+            (
+                state.pane_sessions.get((conn_id, norm_pane))
+                or state.pane_sessions.get((None, norm_pane))
+            )
+            if norm_pane
+            else None
+        )
+
+        # Reveal hidden tmux window if not currently visible as an iTerm2 tab.
+        if norm_win and tab is None:
+            try:
+                await self._set_window_visible(target_conn, norm_win, True)
+            except Exception:
+                pass
+            tab, session = await self._wait_for_target(
+                conn_id, norm_win, norm_pane, timeout=1.5, interval=0.05
+            )
+
+        await self._focus_and_ack(target_conn, conn_id, tab, session, norm_win, norm_pane)
+        return {"ok": True, "mode": "direct"}
+
+    async def _focus_and_ack(
+        self,
+        tmux_conn: Any,
+        conn_id: Optional[str],
+        tab: Optional[Any],
+        session: Optional[Any],
+        norm_win: Optional[str],
+        norm_pane: Optional[str],
+    ) -> None:
+        """Activate native iTerm2 tab/pane and clear bell/unread state in tmux."""
+        if session is None and tab is not None:
+            session = getattr(tab, "current_session", None)
+
+        if session is not None:
+            await session.async_activate(select_tab=True, order_window_front=True)
+        elif tab is not None:
+            await tab.async_activate(order_window_front=True)
+
+        if norm_pane:
+            self._unread_panes.discard((conn_id, norm_pane))
+            self._unread_panes.discard((None, norm_pane))
+
+        # Sync tmux active window/pane so `window_bell_flag` and hooks acknowledge cleanly.
+        if norm_win:
+            try:
+                await tmux_conn.async_send_command(f"select-window -t {norm_win}")
+            except Exception:
+                pass
+        if norm_pane:
+            try:
+                await tmux_conn.async_send_command(f"select-pane -t {norm_pane}")
+            except Exception:
+                pass
+
+    async def _bootstrap_local_attach(
+        self,
+        session_id: Optional[str],
+        window_id: Optional[str],
+        pane_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """Attach a detached local tmux session in the current iTerm2 window via `tmux -CC`."""
+        if not session_id:
+            return {"ok": False, "error": "Missing target tmux session ID."}
+
+        app = await self._get_app()
+        window = self._current_window(app)
+        if window is None:
+            windows = self._iter_windows(app)
+            window = windows[0] if windows else None
+        if window is None:
+            return {"ok": False, "error": "No open iTerm2 window found."}
+
+        tab = await window.async_create_tab()
+        shell_session = getattr(tab, "current_session", None)
+        if shell_session is None:
+            return {"ok": False, "error": "Could not open a tab to attach tmux -CC."}
+
+        attach_cmd = f"exec tmux -CC attach-session -t {shlex.quote(session_id)}\n"
+        await shell_session.async_send_text(attach_cmd)
+
+        # Wait briefly for the tmux -CC connection and requested tab/pane to appear.
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            conns = await self._get_tmux_connections()
+            if conns:
+                conn = conns[0]
+                conn_id = getattr(conn, "connection_id", None)
+                found_tab, found_sess = await self._wait_for_target(
+                    conn_id, window_id, pane_id, timeout=1.2, interval=0.06, reveal_conn=conn
+                )
+                await self._focus_and_ack(
+                    conn, conn_id, found_tab, found_sess, window_id, pane_id
+                )
+                return {"ok": True, "mode": "bootstrap-local"}
+            await asyncio.sleep(0.1)
+
+        return {"ok": True, "mode": "bootstrap-local-pending"}
+
+    async def toggle_window_visibility(
+        self,
+        *,
+        connection_id: Optional[str],
+        window_id: str,
+        visible: bool,
+    ) -> Dict[str, Any]:
+        """Show or hide a tmux window as a native tab inside iTerm2."""
+        conn = await self._find_connection(connection_id)
+        if conn is None:
+            return {"ok": False, "error": "No active tmux -CC connection."}
+        await self._set_window_visible(conn, window_id, visible)
+        return {"ok": True, "visible": visible}
+
+    async def create_window(
+        self,
+        *,
+        connection_id: Optional[str],
+        session_id: str,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a new tmux window inside the specified session."""
+        norm_sess = normalize_session_id(session_id) or session_id
+        conn = await self._find_connection(connection_id)
+        if conn is not None:
+            cmd = f"new-window -t {norm_sess}"
+            if name and name.strip():
+                cmd += f" -n {quote_tmux_arg(name.strip())}"
+            await conn.async_send_command(cmd)
+            return {"ok": True}
+
+        args = ["new-window", "-t", norm_sess]
+        if name and name.strip():
+            args.extend(["-n", name.strip()])
+        res = await self._local_run_fn(args)
+        if res is None:
+            return {"ok": False, "error": "Failed to create tmux window."}
+        return {"ok": True}
+
+    async def rename_target(
+        self,
+        *,
+        connection_id: Optional[str],
+        target_type: str,
+        target_id: str,
+        new_name: str,
+    ) -> Dict[str, Any]:
+        """Rename a tmux session or window."""
+        clean_name = new_name.strip()
+        if not clean_name:
+            return {"ok": False, "error": "Name cannot be empty."}
+        if target_type not in {"session", "window"}:
+            return {"ok": False, "error": f"Unsupported target_type: {target_type}"}
+
+        subcmd = "rename-session" if target_type == "session" else "rename-window"
+        norm_target = (
+            normalize_session_id(target_id)
+            if target_type == "session"
+            else normalize_window_id(target_id)
+        ) or target_id
+
+        conn = await self._find_connection(connection_id)
+        if conn is not None:
+            await conn.async_send_command(
+                f"{subcmd} -t {norm_target} {quote_tmux_arg(clean_name)}"
+            )
+            return {"ok": True}
+
+        res = await self._local_run_fn([subcmd, "-t", norm_target, clean_name])
+        if res is None:
+            return {"ok": False, "error": f"Failed to run {subcmd}."}
+        return {"ok": True}
+
+    async def jump_next_attention(self) -> Dict[str, Any]:
+        """Jump to the longest-waiting window/pane that currently needs attention."""
+        snapshot = await self.collect_snapshot()
+        candidates: List[Tuple[float, int, int, Optional[str], str, str, Optional[str]]] = []
+
+        for s_idx, sess in enumerate(snapshot.sessions):
+            for w_idx, win in enumerate(sess.windows):
+                if win.attention_count <= 0:
+                    continue
+                target_pane_id: Optional[str] = None
+                for pane in win.panes:
+                    if pane.status == NodeStatus.ATTENTION.value:
+                        target_pane_id = pane.pane_id
+                        break
+                if target_pane_id is None:
+                    active_panes = [p for p in win.panes if p.tmux_active]
+                    if active_panes:
+                        target_pane_id = active_panes[0].pane_id
+                    elif win.panes:
+                        target_pane_id = win.panes[0].pane_id
+
+                sort_ts = win.notify_at if win.notify_at > 0 else float("inf")
+                candidates.append(
+                    (sort_ts, s_idx, w_idx, sess.connection_id, sess.session_id, win.window_id, target_pane_id)
+                )
+
+        if not candidates:
+            return {"ok": False, "error": "No sessions currently need attention."}
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        _, _, _, conn_id, sess_id, win_id, pane_id = candidates[0]
+        return await self.activate_target(
+            connection_id=conn_id,
+            session_id=sess_id,
+            window_id=win_id,
+            pane_id=pane_id,
+        )
