@@ -635,6 +635,8 @@
       let lastVisibleItems = []; // [{ key, kind, parentKey, expandable, expanded, target, shortcut }]
       let sse = null;
       let fallbackTimer = null;
+      let lastActivateKey = "";
+      let lastActivateTs = 0;
 
       function loadCollapsed() {
         try {
@@ -682,6 +684,17 @@
           render();
           return { ok: false, error: String(err) };
         }
+      }
+
+      function sendActivate(target) {
+        const key = `${target.connection_id || ""}:${target.session_id || ""}:${target.window_id || ""}:${target.pane_id || ""}`;
+        const now = Date.now();
+        if (key === lastActivateKey && now - lastActivateTs < 350) {
+          return Promise.resolve({ ok: true, deduped: true });
+        }
+        lastActivateKey = key;
+        lastActivateTs = now;
+        return sendAction({ action: "activate", ...target });
       }
 
       function blurActiveControl() {
@@ -1054,21 +1067,10 @@
             sessRow.appendChild(actions);
           }
 
-          sessRow.addEventListener("dblclick", (e) => {
-            e.stopPropagation();
-            editingTarget = {
-              type: "session",
-              id: sess.session_id,
-              connection_id: sess.connection_id || null,
-            };
-            render();
-          });
-
           sessRow.addEventListener("click", () => {
             if (isEditingSession) return;
             blurActiveControl();
-            sendAction({
-              action: "activate",
+            sendActivate({
               connection_id: sess.connection_id,
               session_id: sess.session_id,
               window_id: activeWin ? activeWin.window_id : null,
@@ -1236,21 +1238,10 @@
                 winRow.appendChild(winActions);
               }
 
-              winRow.addEventListener("dblclick", (e) => {
-                e.stopPropagation();
-                editingTarget = {
-                  type: "window",
-                  id: win.window_id,
-                  connection_id: sess.connection_id || null,
-                };
-                render();
-              });
-
               winRow.addEventListener("click", () => {
                 if (isEditingWin) return;
                 blurActiveControl();
-                sendAction({
-                  action: "activate",
+                sendActivate({
                   connection_id: sess.connection_id,
                   session_id: sess.session_id,
                   window_id: win.window_id,
@@ -1334,8 +1325,7 @@
 
                   paneRow.addEventListener("click", () => {
                     blurActiveControl();
-                    sendAction({
-                      action: "activate",
+                    sendActivate({
                       connection_id: sess.connection_id,
                       session_id: sess.session_id,
                       window_id: win.window_id,

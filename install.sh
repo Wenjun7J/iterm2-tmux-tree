@@ -29,6 +29,8 @@ defaults write com.googlecode.iterm2 OpenTmuxWindowsIn -int 2
 defaults write com.googlecode.iterm2 AutoHideTmuxClientSession -bool true
 # Raise the dashboard popup threshold so windows open cleanly as tabs.
 defaults write com.googlecode.iterm2 TmuxDashboardLimit -int 100
+# Do not auto-open the Tmux Dashboard window when a session has hidden windows.
+defaults write com.googlecode.iterm2 OpenTmuxDashboardIfHiddenWindows -bool false
 
 echo "Linking AutoLaunch script into ${AUTOLAUNCH_DIR}..."
 mkdir -p "${AUTOLAUNCH_DIR}"

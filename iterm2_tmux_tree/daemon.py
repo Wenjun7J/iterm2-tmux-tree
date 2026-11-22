@@ -74,22 +74,26 @@ async def _ensure_iterm2_tmux_preferences(connection: Any) -> None:
     """Enforce live in-memory iTerm2 preferences so tmux -CC stays inside the current window."""
     set_pref = getattr(iterm2, "async_set_preference", None)
     pref_key = getattr(iterm2, "PreferenceKey", None)
-    if set_pref is None or pref_key is None:
+    if set_pref is None:
         return
     desired = (
-        ("OPEN_TMUX_WINDOWS_IN", 2),
-        ("AUTO_HIDE_TMUX_CLIENT_SESSION", True),
-        ("TMUX_DASHBOARD_LIMIT", 100),
+        ("OPEN_TMUX_WINDOWS_IN", "OpenTmuxWindowsIn", 2),
+        ("AUTO_HIDE_TMUX_CLIENT_SESSION", "AutoHideTmuxClientSession", True),
+        ("TMUX_DASHBOARD_LIMIT", "TmuxDashboardLimit", 100),
+        (None, "OpenTmuxDashboardIfHiddenWindows", False),
     )
-    for attr, value in desired:
-        key = getattr(pref_key, attr, None)
+    for attr, raw_key, value in desired:
+        key = getattr(pref_key, attr, None) if (pref_key is not None and attr) else raw_key
         if key is None:
-            continue
+            key = raw_key
         try:
             await set_pref(connection, key, value)
         except Exception as exc:
-            logger.warning("Could not set live iTerm2 preference %s=%r: %s", attr, value, exc)
-    logger.info("Verified live iTerm2 tmux preferences (OpenTmuxWindowsIn=2, AutoHide=True, DashboardLimit=100)")
+            logger.warning("Could not set live iTerm2 preference %s=%r: %s", raw_key, value, exc)
+    logger.info(
+        "Verified live iTerm2 tmux preferences "
+        "(OpenTmuxWindowsIn=2, AutoHide=True, DashboardLimit=100, DashboardIfHidden=False)"
+    )
 
 
 def _snapshot_fingerprint(payload: Dict[str, Any]) -> str:

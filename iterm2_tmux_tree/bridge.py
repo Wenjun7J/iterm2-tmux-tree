@@ -94,6 +94,7 @@ class TmuxTreeBridge:
         self._unread_panes: Set[Tuple[Optional[str], str]] = set()
         self._conn_meta_cache: Dict[str, Tuple[str, str, str]] = {}
         self._last_snapshot: Optional[TreeSnapshot] = None
+        self._activate_lock = asyncio.Lock()
 
     @property
     def last_snapshot(self) -> Optional[TreeSnapshot]:
@@ -371,11 +372,13 @@ class TmuxTreeBridge:
         timeout: float = 1.5,
         interval: float = 0.05,
         reveal_conn: Optional[Any] = None,
+        reveal_after: float = 0.9,
     ) -> Tuple[Optional[Any], Optional[Any]]:
         """Poll iTerm2 until the requested tmux tab/pane materializes."""
         norm_win = normalize_window_id(window_id)
         norm_pane = normalize_pane_id(pane_id)
-        deadline = time.monotonic() + timeout
+        start = time.monotonic()
+        deadline = start + timeout
         revealed = False
 
         while True:
@@ -396,17 +399,32 @@ class TmuxTreeBridge:
             if session is not None or (norm_pane is None and tab is not None):
                 return tab, session
 
+            elapsed = time.monotonic() - start
+
+            # For single-pane windows, don't stall waiting for `tmuxWindowPane` if the tab already exists.
+            if tab is not None and session is None and elapsed >= 0.4:
+                tab_sessions = list(getattr(tab, "sessions", []) or [])
+                if len(tab_sessions) == 1:
+                    return tab, tab_sessions[0]
+
+            # Only call `set_window_visible(True)` when the tab itself has STILL not materialized.
             if (
-                reveal_conn is not None
+                tab is None
+                and reveal_conn is not None
                 and norm_win
                 and not revealed
-                and (deadline - time.monotonic()) < (timeout - 0.35)
+                and elapsed >= reveal_after
             ):
                 revealed = True
+                logger.info(
+                    "Window %s did not materialize after %.2fs; revealing via set_window_visible",
+                    norm_win,
+                    elapsed,
+                )
                 try:
                     await self._set_window_visible(reveal_conn, norm_win, True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Fallback set_window_visible(%s, True) failed: %s", norm_win, exc)
 
             if time.monotonic() >= deadline:
                 return tab, session
@@ -563,6 +581,23 @@ class TmuxTreeBridge:
         window_id: Optional[str] = None,
         pane_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Serialize activations so rapid double-clicks cannot race `switch-client`."""
+        async with self._activate_lock:
+            return await self._activate_target_unlocked(
+                connection_id=connection_id,
+                session_id=session_id,
+                window_id=window_id,
+                pane_id=pane_id,
+            )
+
+    async def _activate_target_unlocked(
+        self,
+        *,
+        connection_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        window_id: Optional[str] = None,
+        pane_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Focus a tmux session, window, or specific split pane natively inside iTerm2."""
         norm_sess = normalize_session_id(session_id) or session_id
         norm_win = normalize_window_id(window_id)
@@ -654,6 +689,11 @@ class TmuxTreeBridge:
             moved = await self._consolidate_tabs_into_host_window(
                 host_window_id, conn_id, target_window_id=norm_win
             )
+            if moved == 0:
+                await asyncio.sleep(0.15)
+                moved = await self._consolidate_tabs_into_host_window(
+                    host_window_id, conn_id, target_window_id=norm_win
+                )
             if moved > 0:
                 tab, session = await self._wait_for_target(
                     conn_id, norm_win, norm_pane, timeout=0.5, interval=0.05

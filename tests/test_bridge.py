@@ -310,6 +310,29 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(moved, 1)
         self.assertEqual(host_win.set_tabs_calls, [["tab-1", "tab-2"]])
 
+    async def test_wait_for_target_does_not_reopen_existing_tab_while_pane_var_pending(self) -> None:
+        # Tab @3 already exists with 1 session, but tmuxWindowPane is still None initially.
+        s3 = FakeSession("iterm-3", {"tmuxWindowPane": None, "bellCount": 0})
+        t3 = FakeTab("tab-3", "local", "@3", [s3], s3)
+        host_win = FakeWindow([t3], current_tab=t3, window_id="pty-HOST-WIN")
+        app = FakeApp([host_win])
+        conn = FakeTmuxConnection("local", attached_session="$1", panes_output=_sample_panes_output())
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        tab, sess = await bridge._wait_for_target(
+            "local",
+            "@3",
+            "%3",
+            timeout=0.8,
+            interval=0.05,
+            reveal_conn=conn,
+            reveal_after=0.1,
+        )
+        self.assertIs(tab, t3)
+        self.assertIs(sess, s3)
+        # Must NOT have called set_window_visible(True) on an already-materialized tab.
+        self.assertEqual(conn.visibility_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
