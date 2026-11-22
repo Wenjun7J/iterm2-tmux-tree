@@ -90,6 +90,16 @@ If you prefer a different trigger shortcut (or turn off `^B:ON` in the footer), 
 - **Sidebar Position**: iTerm2 docks the Toolbelt strictly on the **right edge** of the window; there is no iTerm2 preference to move the Toolbelt to the left side.
 - **Session Switching**: Switching between sessions on the same tmux server issues `switch-client` on the active `-CC` connection, replacing the current window's native tabs in-place while leaving previous sessions running cleanly in the background.
 
+## Troubleshooting & Logs
+
+The daemon writes rotating runtime logs (all actions, session affinity pinning, stray tab consolidation, and errors) to:
+
+```bash
+tail -f ~/.local/state/iterm2-tmux-tree/daemon.log
+```
+
+You can also view live script output inside iTerm2 under **Scripts → Manage → Console** (`iterm2_tmux_tree.py`).
+
 ## Development & Tests
 
 Run the unit test suite with standard Python (no virtual environment required):

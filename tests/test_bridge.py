@@ -5,7 +5,11 @@ from __future__ import annotations
 import unittest
 from typing import Any, Dict, List, Optional
 
-from iterm2_tmux_tree.bridge import TmuxTreeBridge
+from iterm2_tmux_tree.bridge import (
+    TmuxTreeBridge,
+    encode_iterm_affinities,
+    encode_iterm_hidden,
+)
 from iterm2_tmux_tree.models import NodeStatus
 from iterm2_tmux_tree.parser import SEP
 
@@ -50,10 +54,17 @@ class FakeTab:
 
 
 class FakeWindow:
-    def __init__(self, tabs: List[FakeTab], current_tab: Optional[FakeTab] = None) -> None:
+    def __init__(
+        self,
+        tabs: List[FakeTab],
+        current_tab: Optional[FakeTab] = None,
+        window_id: str = "pty-HOST-WIN",
+    ) -> None:
+        self.window_id = window_id
         self.tabs = tabs
         self.current_tab = current_tab or (tabs[0] if tabs else None)
         self.created_tabs: List[FakeTab] = []
+        self.set_tabs_calls: List[List[str]] = []
 
     async def async_create_tab(self) -> FakeTab:
         sess = FakeSession("new-shell-sess", {})
@@ -61,6 +72,10 @@ class FakeWindow:
         self.tabs.append(tab)
         self.created_tabs.append(tab)
         return tab
+
+    async def async_set_tabs(self, tabs: List[FakeTab]) -> None:
+        self.tabs = list(tabs)
+        self.set_tabs_calls.append([t.tab_id for t in self.tabs])
 
 
 class FakeApp:
@@ -98,6 +113,10 @@ class FakeTmuxConnection:
             return SEP.join((self.server_pid, self.socket_path, self.attached_session, self.client_name))
         if command.startswith("list-panes -a"):
             return self.panes_output
+        if command.startswith("list-windows -t $1"):
+            return "@3\n@4\n@5\n"
+        if command.startswith("list-windows -t $0"):
+            return "@1\n@2\n"
         return ""
 
     async def async_set_tmux_window_visible(self, window_id: str, visible: bool) -> None:
@@ -233,6 +252,63 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(ren["ok"])
         self.assertIn('rename-window -t @2 "my tests"', conn.commands)
+
+    async def test_hex_encoders_and_single_window_pinning_on_switch(self) -> None:
+        aff = encode_iterm_affinities(["@94", "@213"], "pty-HOST-WIN")
+        self.assertTrue(aff.startswith("a_"))
+        self.assertEqual(bytes.fromhex(aff[2:]).decode("utf-8"), "94,213,pty-HOST-WIN;")
+
+        hid = encode_iterm_hidden(["@94", "@207", "@209"])
+        self.assertTrue(hid.startswith("i_"))
+        self.assertEqual(bytes.fromhex(hid[2:]).decode("utf-8"), "94,207,209")
+
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], s1)
+        host_win = FakeWindow([t1], current_tab=t1, window_id="pty-HOST-WIN")
+        app = FakeApp([host_win])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+
+        s3 = FakeSession("iterm-3", {"tmuxWindowPane": 3, "bellCount": 0})
+        t3 = FakeTab("tab-3", "local", "@3", [s3], s3)
+
+        def _simulate_session_changed(cmd: str) -> None:
+            if cmd.startswith("switch-client"):
+                conn.attached_session = "$1"
+                host_win.tabs[:] = [t3]
+                host_win.current_tab = t3
+
+        conn.on_command = _simulate_session_changed
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        res = await bridge.activate_target(
+            connection_id="local", session_id="$1", window_id="@3", pane_id="%3"
+        )
+        self.assertTrue(res["ok"])
+        expected_aff = encode_iterm_affinities(["@3", "@4", "@5"], "pty-HOST-WIN")
+        expected_hid = encode_iterm_hidden(["@4", "@5"])
+        self.assertIn(f"set-option -t $1 @affinities {expected_aff}", conn.commands)
+        self.assertIn(f"set-option -t $1 @hidden {expected_hid}", conn.commands)
+        self.assertIn("set-option -u -t $1 @origins", conn.commands)
+        self.assertIn("set-option -u -t $1 @buried_indexes", conn.commands)
+
+    async def test_consolidate_pulls_stray_popup_tab_into_host_window(self) -> None:
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], s1)
+        host_win = FakeWindow([t1], current_tab=t1, window_id="pty-HOST-WIN")
+
+        s2 = FakeSession("iterm-2", {"tmuxWindowPane": 2, "bellCount": 0})
+        t2 = FakeTab("tab-2", "local", "@2", [s2], s2)
+        stray_win = FakeWindow([t2], current_tab=t2, window_id="pty-STRAY-POPUP")
+
+        app = FakeApp([host_win, stray_win])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        moved = await bridge._consolidate_tabs_into_host_window(
+            "pty-HOST-WIN", "local", target_window_id="@2"
+        )
+        self.assertEqual(moved, 1)
+        self.assertEqual(host_win.set_tabs_calls, [["tab-1", "tab-2"]])
 
 
 if __name__ == "__main__":

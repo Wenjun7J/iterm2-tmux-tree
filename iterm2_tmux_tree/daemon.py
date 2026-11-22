@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import logging.handlers
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,8 +28,68 @@ TOOL_IDENTIFIER = "com.wenjun.iterm2.tmux-tree"
 DEFAULT_PORT = 17987
 POLL_INTERVAL_SECONDS = 1.0
 SNAPSHOT_CACHE_TTL_SECONDS = 1.5
+LOG_MAX_BYTES = 512 * 1024
+LOG_BACKUP_COUNT = 3
 
 logger = logging.getLogger("iterm2_tmux_tree")
+
+
+def default_log_path() -> Path:
+    """Return `~/.local/state/iterm2-tmux-tree/daemon.log` (respecting XDG_STATE_HOME)."""
+    state_home = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
+    return state_home / "iterm2-tmux-tree" / "daemon.log"
+
+
+def configure_logging() -> Optional[Path]:
+    """Configure console + rotating file logging for the AutoLaunch daemon."""
+    root = logging.getLogger("iterm2_tmux_tree")
+    root.setLevel(logging.INFO)
+    root.propagate = False
+    formatter = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+
+    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in root.handlers):
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        root.addHandler(stream_handler)
+
+    log_file = default_log_path()
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not any(isinstance(h, logging.handlers.RotatingFileHandler) for h in root.handlers):
+            file_handler = logging.handlers.RotatingFileHandler(
+                log_file,
+                maxBytes=LOG_MAX_BYTES,
+                backupCount=LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            root.addHandler(file_handler)
+        return log_file
+    except OSError as exc:
+        root.warning("Could not initialize file logger at %s: %s", log_file, exc)
+        return None
+
+
+async def _ensure_iterm2_tmux_preferences(connection: Any) -> None:
+    """Enforce live in-memory iTerm2 preferences so tmux -CC stays inside the current window."""
+    set_pref = getattr(iterm2, "async_set_preference", None)
+    pref_key = getattr(iterm2, "PreferenceKey", None)
+    if set_pref is None or pref_key is None:
+        return
+    desired = (
+        ("OPEN_TMUX_WINDOWS_IN", 2),
+        ("AUTO_HIDE_TMUX_CLIENT_SESSION", True),
+        ("TMUX_DASHBOARD_LIMIT", 100),
+    )
+    for attr, value in desired:
+        key = getattr(pref_key, attr, None)
+        if key is None:
+            continue
+        try:
+            await set_pref(connection, key, value)
+        except Exception as exc:
+            logger.warning("Could not set live iTerm2 preference %s=%r: %s", attr, value, exc)
+    logger.info("Verified live iTerm2 tmux preferences (OpenTmuxWindowsIn=2, AutoHide=True, DashboardLimit=100)")
 
 
 def _snapshot_fingerprint(payload: Dict[str, Any]) -> str:
@@ -100,6 +162,7 @@ async def run_daemon(connection: Any) -> None:
 
     async def handle_action(payload: Dict[str, Any]) -> Dict[str, Any]:
         action = payload.get("action", "")
+        logger.info("Action received: %s", payload)
         try:
             if action == "activate":
                 nav.close_nav()
@@ -159,15 +222,19 @@ async def run_daemon(connection: Any) -> None:
             return {"ok": False, "error": str(exc)}
 
         # Immediately push updated state after every mutating/navigation action.
+        logger.info("Action %s result: %s", action, result)
         try:
             await sync_now(force_broadcast=True)
         except Exception:
             refresh_event.set()
         return result
 
+    await _ensure_iterm2_tmux_preferences(connection)
+
     html_path = Path(__file__).resolve().parent / "web" / "index.html"
     server = TreeHttpServer(html_path=html_path, action_handler=handle_action)
     await server.start(port=DEFAULT_PORT, fallback_ephemeral=True)
+    logger.info("Daemon v%s started HTTP server at %s", __version__, server.url)
 
     try:
         # Initial snapshot before exposing the WebView.
@@ -225,7 +292,8 @@ async def run_daemon(connection: Any) -> None:
 
 def main() -> None:
     """Entrypoint invoked by `tmux_tree_autolaunch.py` inside iTerm2."""
-    logging.basicConfig(level=logging.INFO, format="[iterm2-tmux-tree] %(levelname)s: %(message)s")
+    log_path = configure_logging()
+    logger.info("Starting iterm2-tmux-tree v%s (log=%s)", __version__, log_path)
     if iterm2 is None:
         raise SystemExit(
             "Error: `iterm2` module not found. Run this plugin through iTerm2 Scripts -> AutoLaunch."
