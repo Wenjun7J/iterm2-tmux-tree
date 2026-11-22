@@ -208,7 +208,7 @@ class TmuxTreeBridge:
             snapshot = build_tree_snapshot(
                 local_lines,
                 source="local-cli",
-                message="Local tmux sessions detected (detached). Click any item to attach via tmux -CC.",
+                message="",
             )
         else:
             snapshot = TreeSnapshot(

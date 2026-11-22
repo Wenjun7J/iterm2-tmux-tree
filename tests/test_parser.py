@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 
 from iterm2_tmux_tree.models import NodeStatus
@@ -9,6 +10,7 @@ from iterm2_tmux_tree.parser import (
     SEP,
     build_tree_snapshot,
     classify_pane_status,
+    clean_display_title,
     normalize_pane_id,
     normalize_session_id,
     normalize_window_id,
@@ -224,6 +226,14 @@ class TestParser(unittest.TestCase):
         pane = snap.sessions[0].windows[0].panes[0]
         self.assertEqual(pane.title, f"prefix {SEP} suffix")
         self.assertEqual(pane.status, NodeStatus.WORKING.value)
+
+    def test_home_directory_fallback_shortens_to_tilde(self) -> None:
+        home = os.path.expanduser("~")
+        self.assertEqual(clean_display_title("agy", home, "agy"), "~")
+        self.assertEqual(
+            clean_display_title("Spill-to-disk task", home, "ssh"),
+            "Spill-to-disk task",
+        )
 
 
 if __name__ == "__main__":

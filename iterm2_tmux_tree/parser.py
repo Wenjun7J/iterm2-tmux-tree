@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import re
@@ -187,12 +188,22 @@ def clean_display_title(title: str, path: str, command: str) -> str:
     """Produce a concise, readable pane title suited for a narrow Toolbelt tree."""
     cleaned = " ".join(title.split())
     cleaned = LEADING_BRAILLE_RE.sub("", cleaned).strip()
+    try:
+        user_suffix = f" | {getpass.getuser()}"
+        if cleaned.endswith(user_suffix):
+            cleaned = cleaned[: -len(user_suffix)].strip()
+    except Exception:
+        pass
     if cleaned and cleaned.lower() not in GENERIC_TITLES:
         # Ignore bare local hostnames like `MacBook-Pro.local` when a folder name is clearer.
         if not (cleaned.endswith(".local") and " " not in cleaned):
             return cleaned[:80]
     if path:
-        base = os.path.basename(path.rstrip("/")) or path
+        norm_path = path.rstrip("/")
+        home_dir = os.path.expanduser("~").rstrip("/")
+        if norm_path and norm_path == home_dir:
+            return "~"
+        base = os.path.basename(norm_path) or path
         if base:
             return base[:60]
     return command or ""

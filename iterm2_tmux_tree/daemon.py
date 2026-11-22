@@ -5,10 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from . import __version__
 from .bridge import TmuxTreeBridge
+from .keyboard import ItermKeyboardController
+from .models import TreeSnapshot
+from .nav import TreeNavController
 from .server import TreeHttpServer
 
 try:
@@ -18,7 +23,9 @@ except ImportError:
 
 TOOL_DISPLAY_NAME = "Tmux Tree"
 TOOL_IDENTIFIER = "com.wenjun.iterm2.tmux-tree"
+DEFAULT_PORT = 17987
 POLL_INTERVAL_SECONDS = 1.0
+SNAPSHOT_CACHE_TTL_SECONDS = 1.5
 
 logger = logging.getLogger("iterm2_tmux_tree")
 
@@ -38,15 +45,23 @@ async def run_daemon(connection: Any) -> None:
         )
 
     bridge = TmuxTreeBridge(connection, iterm2_module=iterm2)
+    nav = TreeNavController(prefix_enabled=True)
     refresh_event = asyncio.Event()
     refresh_lock = asyncio.Lock()
     last_fingerprint: Optional[str] = None
+    last_snapshot: Optional[TreeSnapshot] = None
+
+    def _serialize_snapshot(snapshot: TreeSnapshot) -> Dict[str, Any]:
+        snapshot.version = __version__
+        snapshot.nav = nav.to_dict(snapshot)
+        return snapshot.to_dict()
 
     async def sync_now(*, force_broadcast: bool = False) -> Dict[str, Any]:
-        nonlocal last_fingerprint
+        nonlocal last_fingerprint, last_snapshot
         async with refresh_lock:
             snapshot = await bridge.collect_snapshot()
-            payload = snapshot.to_dict()
+            last_snapshot = snapshot
+            payload = _serialize_snapshot(snapshot)
             fp = _snapshot_fingerprint(payload)
             changed = force_broadcast or fp != last_fingerprint
             if changed:
@@ -56,10 +71,39 @@ async def run_daemon(connection: Any) -> None:
                 server.update_state(payload, broadcast=False)
             return payload
 
+    async def get_cached_snapshot() -> TreeSnapshot:
+        nonlocal last_snapshot
+        if (
+            last_snapshot is not None
+            and (time.time() - last_snapshot.timestamp) <= SNAPSHOT_CACHE_TTL_SECONDS
+        ):
+            return last_snapshot
+        await sync_now(force_broadcast=False)
+        assert last_snapshot is not None
+        return last_snapshot
+
+    async def broadcast_nav_now() -> None:
+        nonlocal last_fingerprint
+        snap = await get_cached_snapshot()
+        payload = _serialize_snapshot(snap)
+        last_fingerprint = _snapshot_fingerprint(payload)
+        server.update_state(payload, broadcast=True)
+
+    keyboard = ItermKeyboardController(
+        connection=connection,
+        iterm2_module=iterm2,
+        bridge=bridge,
+        nav=nav,
+        get_snapshot=get_cached_snapshot,
+        broadcast_state=broadcast_nav_now,
+    )
+
     async def handle_action(payload: Dict[str, Any]) -> Dict[str, Any]:
         action = payload.get("action", "")
         try:
             if action == "activate":
+                nav.close_nav()
+                keyboard.notify_nav_closed()
                 result = await bridge.activate_target(
                     connection_id=payload.get("connection_id"),
                     session_id=payload.get("session_id"),
@@ -86,7 +130,25 @@ async def run_daemon(connection: Any) -> None:
                     new_name=str(payload.get("new_name", "")),
                 )
             elif action == "next_attention":
+                nav.close_nav()
+                keyboard.notify_nav_closed()
                 result = await bridge.jump_next_attention()
+            elif action == "set_prefix_enabled":
+                nav.prefix_enabled = bool(payload.get("enabled", True))
+                keyboard.notify_prefix_setting_changed()
+                await broadcast_nav_now()
+                return {"ok": True, "prefix_enabled": nav.prefix_enabled}
+            elif action == "nav_mode":
+                snap = await get_cached_snapshot()
+                mode = str(payload.get("mode", "windows"))
+                nav.set_view_mode(snap, mode)
+                await broadcast_nav_now()
+                return {"ok": True, "mode": nav.mode}
+            elif action == "nav_cancel":
+                nav.close_nav()
+                keyboard.notify_nav_closed()
+                await broadcast_nav_now()
+                return {"ok": True}
             elif action == "refresh":
                 await sync_now(force_broadcast=True)
                 return {"ok": True}
@@ -105,7 +167,7 @@ async def run_daemon(connection: Any) -> None:
 
     html_path = Path(__file__).resolve().parent / "web" / "index.html"
     server = TreeHttpServer(html_path=html_path, action_handler=handle_action)
-    await server.start()
+    await server.start(port=DEFAULT_PORT, fallback_ephemeral=True)
 
     try:
         # Initial snapshot before exposing the WebView.
@@ -119,7 +181,7 @@ async def run_daemon(connection: Any) -> None:
             connection,
             TOOL_DISPLAY_NAME,
             TOOL_IDENTIFIER,
-            False,
+            True,
             server.url,
         )
 
@@ -150,12 +212,13 @@ async def run_daemon(connection: Any) -> None:
 
         poll_task = asyncio.create_task(poll_loop())
         focus_task = asyncio.create_task(focus_loop())
+        keyboard_task = asyncio.create_task(keyboard.run())
         try:
-            await asyncio.gather(poll_task, focus_task)
+            await asyncio.gather(poll_task, focus_task, keyboard_task)
         finally:
-            poll_task.cancel()
-            focus_task.cancel()
-            await asyncio.gather(poll_task, focus_task, return_exceptions=True)
+            for task in (poll_task, focus_task, keyboard_task):
+                task.cancel()
+            await asyncio.gather(poll_task, focus_task, keyboard_task, return_exceptions=True)
     finally:
         await server.stop()
 

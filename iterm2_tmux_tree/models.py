@@ -92,6 +92,8 @@ class TreeSnapshot:
     sessions: List[SessionNode] = field(default_factory=list)
     timestamp: float = 0.0
     message: str = ""
+    version: str = ""
+    nav: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

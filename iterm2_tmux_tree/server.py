@@ -52,8 +52,19 @@ class TreeHttpServer:
     def url(self) -> str:
         return f"http://127.0.0.1:{self._port}/"
 
-    async def start(self, host: str = "127.0.0.1", port: int = 0) -> None:
-        self._server = await asyncio.start_server(self._handle_client, host=host, port=port)
+    async def start(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        fallback_ephemeral: bool = False,
+    ) -> None:
+        try:
+            self._server = await asyncio.start_server(self._handle_client, host=host, port=port)
+        except OSError:
+            if not fallback_ephemeral or port == 0:
+                raise
+            self._server = await asyncio.start_server(self._handle_client, host=host, port=0)
         sockets = self._server.sockets or []
         if not sockets:
             raise RuntimeError("Server failed to bind a local TCP socket.")

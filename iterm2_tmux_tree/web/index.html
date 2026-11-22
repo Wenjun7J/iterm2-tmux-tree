@@ -6,45 +6,48 @@
   <title>Tmux Tree</title>
   <style>
     :root {
-      --bg: #1c1d20;
-      --bg-elev: #24262b;
+      --bg: #1a1b1e;
+      --bg-elev: #23252a;
       --bg-hover: rgba(255, 255, 255, 0.06);
-      --bg-active: rgba(82, 148, 226, 0.22);
+      --bg-active: rgba(82, 148, 226, 0.2);
+      --cursor-bg: #2e67c9;
+      --cursor-fg: #ffffff;
       --border: rgba(255, 255, 255, 0.09);
       --text: #e6e8ec;
-      --text-muted: #9aa0ab;
-      --text-dim: #6f7683;
+      --text-muted: #98a0ac;
+      --text-dim: #6c7380;
       --accent: #5aa3ff;
       --attached: #3ddc84;
       --work-fg: #5cd6ff;
       --work-bg: rgba(92, 214, 255, 0.14);
-      --work-border: rgba(92, 214, 255, 0.35);
+      --work-border: rgba(92, 214, 255, 0.36);
       --attn-fg: #ffb547;
       --attn-bg: rgba(255, 181, 71, 0.16);
       --attn-border: rgba(255, 181, 71, 0.45);
       --danger: #ff6b6b;
-      --radius: 6px;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
     }
 
     @media (prefers-color-scheme: light) {
       :root {
-        --bg: #f4f5f7;
+        --bg: #f5f6f8;
         --bg-elev: #ffffff;
         --bg-hover: rgba(0, 0, 0, 0.05);
-        --bg-active: rgba(0, 122, 255, 0.14);
+        --bg-active: rgba(0, 112, 243, 0.12);
+        --cursor-bg: #0066dc;
+        --cursor-fg: #ffffff;
         --border: rgba(0, 0, 0, 0.1);
-        --text: #1c1f24;
-        --text-muted: #5b6370;
-        --text-dim: #8a929e;
-        --accent: #0070f3;
+        --text: #1b1e24;
+        --text-muted: #5a6270;
+        --text-dim: #8c94a1;
+        --accent: #0066dc;
         --attached: #1a9e52;
         --work-fg: #0277bd;
         --work-bg: rgba(2, 119, 189, 0.1);
         --work-border: rgba(2, 119, 189, 0.3);
         --attn-fg: #b85d00;
-        --attn-bg: rgba(235, 134, 0, 0.14);
+        --attn-bg: rgba(235, 134, 0, 0.13);
         --attn-border: rgba(235, 134, 0, 0.42);
       }
     }
@@ -62,8 +65,8 @@
       background: var(--bg);
       color: var(--text);
       font-family: var(--sans);
-      font-size: 12px;
-      line-height: 1.35;
+      font-size: 11.5px;
+      line-height: 1.25;
       overflow: hidden;
     }
 
@@ -74,7 +77,7 @@
     }
 
     .header {
-      padding: 8px 8px 6px;
+      padding: 5px 6px 4px;
       border-bottom: 1px solid var(--border);
       background: var(--bg);
       flex-shrink: 0;
@@ -82,36 +85,59 @@
 
     .search-row {
       display: flex;
-      gap: 4px;
+      gap: 3px;
       align-items: center;
     }
 
     .search-input {
       flex: 1;
       min-width: 0;
-      padding: 4px 7px;
-      border-radius: var(--radius);
+      height: 22px;
+      padding: 2px 6px;
+      border-radius: 4px;
       border: 1px solid var(--border);
       background: var(--bg-elev);
       color: var(--text);
       font-family: var(--sans);
-      font-size: 11.5px;
+      font-size: 11px;
       outline: none;
       user-select: text;
       -webkit-user-select: text;
     }
 
-    .search-input:focus {
+    .search-input:focus,
+    .search-input.nav-filter-active {
+      border-color: var(--accent);
+    }
+
+    .mini-btn {
+      height: 22px;
+      min-width: 20px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 0 5px;
+      font-family: var(--mono);
+      font-size: 10px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .mini-btn:hover {
+      color: var(--text);
       border-color: var(--accent);
     }
 
     .icon-btn {
-      border: 1px solid transparent;
+      border: none;
       background: transparent;
       color: var(--text-muted);
-      border-radius: 4px;
-      padding: 2px 5px;
-      font-size: 11px;
+      border-radius: 3px;
+      padding: 1px 4px;
+      font-size: 10.5px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
@@ -127,9 +153,10 @@
     .filter-row {
       display: flex;
       align-items: center;
-      gap: 4px;
-      margin-top: 6px;
-      flex-wrap: wrap;
+      gap: 3px;
+      margin-top: 4px;
+      flex-wrap: nowrap;
+      overflow: hidden;
     }
 
     .pill {
@@ -137,13 +164,11 @@
       background: var(--bg-elev);
       color: var(--text-muted);
       border-radius: 999px;
-      padding: 2px 7px;
-      font-size: 10.5px;
+      padding: 1px 6px;
+      font-size: 10px;
       cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
       white-space: nowrap;
+      line-height: 1.4;
     }
 
     .pill:hover {
@@ -154,17 +179,18 @@
       border-color: var(--accent);
       color: var(--text);
       background: var(--bg-active);
+      font-weight: 600;
     }
 
-    .pill.pill-work.active,
-    .pill.pill-work.has-items {
+    .pill.pill-work.has-items,
+    .pill.pill-work.active {
       color: var(--work-fg);
       border-color: var(--work-border);
       background: var(--work-bg);
     }
 
-    .pill.pill-attn.active,
-    .pill.pill-attn.has-items {
+    .pill.pill-attn.has-items,
+    .pill.pill-attn.active {
       color: var(--attn-fg);
       border-color: var(--attn-border);
       background: var(--attn-bg);
@@ -176,74 +202,70 @@
       background: var(--attn-bg);
       color: var(--attn-fg);
       border-radius: 999px;
-      padding: 2px 8px;
-      font-size: 10.5px;
+      padding: 1px 7px;
+      font-size: 10px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      line-height: 1.4;
     }
 
     .next-attn-btn:hover {
-      filter: brightness(1.12);
+      filter: brightness(1.1);
     }
 
     .tree-scroll {
       flex: 1;
       overflow-y: auto;
       overflow-x: hidden;
-      padding: 6px 4px 12px;
+      padding: 3px 4px 8px;
+      outline: none;
     }
 
-    .banner {
-      margin: 6px 6px 8px;
-      padding: 7px 8px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
+    .error-banner {
+      margin: 2px 2px 4px;
+      padding: 4px 6px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 107, 107, 0.45);
+      color: var(--danger);
       background: var(--bg-elev);
+      font-size: 10.5px;
+    }
+
+    .empty-state {
+      padding: 18px 10px;
+      text-align: center;
       color: var(--text-muted);
       font-size: 11px;
     }
 
-    .banner.error {
-      border-color: rgba(255, 107, 107, 0.45);
-      color: var(--danger);
-    }
-
-    .empty-state {
-      padding: 24px 12px;
-      text-align: center;
-      color: var(--text-muted);
-      font-size: 11.5px;
-    }
-
     .empty-state code {
       display: inline-block;
-      margin-top: 8px;
-      padding: 4px 7px;
+      margin-top: 6px;
+      padding: 3px 6px;
       border-radius: 4px;
       background: var(--bg-elev);
       border: 1px solid var(--border);
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--text);
       user-select: text;
       -webkit-user-select: text;
     }
 
     .session-block {
-      margin-bottom: 4px;
+      margin-bottom: 2px;
     }
 
     .row {
       display: flex;
       align-items: center;
       gap: 4px;
-      min-height: 24px;
-      padding: 2px 6px;
-      border-radius: 5px;
+      height: 20px;
+      padding: 0 5px;
+      border-radius: 3px;
       cursor: pointer;
       position: relative;
-      border-left: 2px solid transparent;
     }
 
     .row:hover {
@@ -252,46 +274,107 @@
 
     .row.focused {
       background: var(--bg-active);
-      border-left-color: var(--accent);
+    }
+
+    .row.focused::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 3px;
+      bottom: 3px;
+      width: 2px;
+      border-radius: 1px;
+      background: var(--accent);
     }
 
     .row.session-row {
+      height: 21px;
       font-weight: 600;
-      padding-left: 4px;
+      padding-left: 5px;
+      margin-top: 2px;
     }
 
-    .row.session-row.has-attn {
-      border-left-color: var(--attn-fg);
+    .row.session-row.has-attn::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 3px;
+      bottom: 3px;
+      width: 2px;
+      border-radius: 1px;
+      background: var(--attn-fg);
     }
 
-    .row.session-row.has-work:not(.has-attn) {
-      border-left-color: var(--work-fg);
+    .row.session-row.has-work:not(.has-attn)::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 3px;
+      bottom: 3px;
+      width: 2px;
+      border-radius: 1px;
+      background: var(--work-fg);
     }
 
     .row.window-row {
-      padding-left: 16px;
+      height: 19px;
+      padding-left: 12px;
     }
 
     .row.pane-row {
-      padding-left: 30px;
-      min-height: 22px;
+      height: 18px;
+      padding-left: 25px;
       color: var(--text-muted);
+      font-size: 11px;
     }
 
     .row.pane-row.focused {
       color: var(--text);
     }
 
+    .row.nav-cursor {
+      background: var(--cursor-bg) !important;
+      color: var(--cursor-fg) !important;
+    }
+
+    .row.nav-cursor * {
+      color: var(--cursor-fg) !important;
+      border-color: rgba(255, 255, 255, 0.45) !important;
+    }
+
+    .row.nav-cursor::before {
+      display: none;
+    }
+
+    .shortcut-tag {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--accent);
+      flex-shrink: 0;
+      min-width: 17px;
+      text-align: center;
+      font-weight: 600;
+    }
+
+    .tree-branch {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-dim);
+      flex-shrink: 0;
+      width: 12px;
+      text-align: center;
+    }
+
     .chevron {
-      width: 14px;
-      height: 14px;
+      width: 12px;
+      height: 12px;
       flex-shrink: 0;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       color: var(--text-dim);
-      font-size: 10px;
-      border-radius: 3px;
+      font-size: 9px;
+      border-radius: 2px;
     }
 
     .chevron:hover {
@@ -299,13 +382,9 @@
       color: var(--text);
     }
 
-    .chevron.placeholder {
-      visibility: hidden;
-    }
-
     .dot {
-      width: 7px;
-      height: 7px;
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
       flex-shrink: 0;
     }
@@ -315,13 +394,13 @@
     }
 
     .dot.detached {
-      border: 1.5px solid var(--text-dim);
+      border: 1.3px solid var(--text-dim);
       background: transparent;
     }
 
     .dot.attn {
       background: var(--attn-fg);
-      box-shadow: 0 0 0 2px var(--attn-bg);
+      box-shadow: 0 0 0 1.5px var(--attn-bg);
       animation: pulse 1.6s ease-in-out infinite;
     }
 
@@ -332,12 +411,12 @@
 
     .dot.idle {
       background: var(--text-dim);
-      opacity: 0.45;
+      opacity: 0.4;
     }
 
     @keyframes pulse {
       0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.82); }
+      50% { opacity: 0.4; transform: scale(0.82); }
     }
 
     .label {
@@ -355,16 +434,30 @@
       margin-right: 3px;
     }
 
+    .inline-detail {
+      color: var(--text-muted);
+      font-weight: 400;
+      margin-left: 4px;
+      font-size: 11px;
+    }
+
+    .pane-count {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--text-dim);
+      margin-left: 4px;
+    }
+
     .pane-cmd {
       font-family: var(--mono);
-      font-size: 10px;
-      padding: 0 4px;
+      font-size: 9.5px;
+      padding: 0 3px;
       border-radius: 3px;
       background: var(--bg-elev);
       border: 1px solid var(--border);
       color: var(--text-muted);
       flex-shrink: 0;
-      max-width: 68px;
+      max-width: 58px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -378,14 +471,15 @@
     }
 
     .badge {
-      font-size: 9.5px;
+      font-size: 9px;
       font-weight: 700;
       letter-spacing: 0.02em;
-      padding: 1px 5px;
+      padding: 0 4px;
+      height: 14px;
+      line-height: 13px;
       border-radius: 999px;
       display: inline-flex;
       align-items: center;
-      gap: 3px;
       white-space: nowrap;
     }
 
@@ -411,9 +505,8 @@
     .row-actions {
       display: none;
       align-items: center;
-      gap: 2px;
+      gap: 1px;
       flex-shrink: 0;
-      margin-left: 2px;
     }
 
     .row:hover .row-actions {
@@ -423,27 +516,74 @@
     .rename-input {
       flex: 1;
       min-width: 0;
-      padding: 1px 5px;
-      border-radius: 4px;
+      height: 17px;
+      padding: 0 4px;
+      border-radius: 3px;
       border: 1px solid var(--accent);
       background: var(--bg-elev);
       color: var(--text);
       font-family: var(--sans);
-      font-size: 11.5px;
+      font-size: 11px;
       outline: none;
       user-select: text;
       -webkit-user-select: text;
     }
 
     .footer {
-      padding: 4px 8px;
+      height: 20px;
+      padding: 0 6px;
       border-top: 1px solid var(--border);
       font-size: 10px;
       color: var(--text-dim);
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       flex-shrink: 0;
+      background: var(--bg);
+    }
+
+    .footer.nav-mode {
+      background: var(--cursor-bg);
+      color: var(--cursor-fg);
+    }
+
+    .footer.prefix-mode {
+      background: var(--attn-bg);
+      color: var(--attn-fg);
+      font-weight: 600;
+    }
+
+    .footer-left {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .prefix-toggle {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      border-radius: 3px;
+      padding: 0 4px;
+      height: 15px;
+      font-family: var(--mono);
+      font-size: 9px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .prefix-toggle.on {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .footer.nav-mode .prefix-toggle {
+      background: rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+      border-color: rgba(255, 255, 255, 0.35);
     }
   </style>
 </head>
@@ -455,38 +595,44 @@
           id="searchInput"
           class="search-input"
           type="text"
-          placeholder="Filter sessions, windows, panes..."
+          placeholder="Filter (/) ..."
           autocomplete="off"
           spellcheck="false"
         />
-        <button id="refreshBtn" class="icon-btn" title="Refresh tmux tree">&#8635;</button>
+        <button id="modeSessionsBtn" class="mini-btn" title="Collapse sessions (Ctrl+b s)">s</button>
+        <button id="modeWindowsBtn" class="mini-btn" title="Expand windows (Ctrl+b w)">w</button>
+        <button id="refreshBtn" class="mini-btn" title="Refresh tmux tree">&#8635;</button>
       </div>
       <div class="filter-row">
         <button id="filterAll" class="pill active" data-filter="all">All</button>
-        <button id="filterWork" class="pill pill-work" data-filter="working">Working 0</button>
+        <button id="filterWork" class="pill pill-work" data-filter="working">Work 0</button>
         <button id="filterAttn" class="pill pill-attn" data-filter="attention">Attn 0</button>
-        <button id="nextAttnBtn" class="next-attn-btn" style="display:none" title="Jump to oldest unread session/window">
-          Next Attn
+        <button id="nextAttnBtn" class="next-attn-btn" style="display:none" title="Jump to oldest unread (Ctrl+b a)">
+          Next &#9656;
         </button>
       </div>
     </div>
 
-    <div id="treeContainer" class="tree-scroll"></div>
+    <div id="treeContainer" class="tree-scroll" tabindex="0"></div>
 
-    <div class="footer">
-      <span id="statusText">Connecting...</span>
-      <span id="sourceBadge"></span>
+    <div id="footer" class="footer">
+      <span id="statusText" class="footer-left">Connecting...</span>
+      <button id="prefixToggleBtn" class="prefix-toggle on" title="Toggle Ctrl+b w/s/a/A interception in terminal">^B:ON</button>
     </div>
   </div>
 
   <script>
     (function () {
-      const STORAGE_KEY = "iterm2_tmux_tree_collapsed_v1";
+      const STORAGE_KEY = "iterm2_tmux_tree_collapsed_v2";
       let snapshot = null;
+      let initialVersion = null;
       let statusFilter = "all"; // "all" | "working" | "attention"
       let searchQuery = "";
-      let editingTarget = null; // { type, id, connection_id, value }
+      let editingTarget = null;
       let errorToast = "";
+      let localCursorKey = null;
+      let webviewHasKeyFocus = false;
+      let lastVisibleItems = []; // [{ key, kind, parentKey, expandable, expanded, target, shortcut }]
       let sse = null;
       let fallbackTimer = null;
 
@@ -499,19 +645,19 @@
         }
       }
 
-      const collapsed = loadCollapsed();
+      const localCollapsed = loadCollapsed();
 
       function saveCollapsed() {
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(collapsed)));
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(localCollapsed)));
         } catch (_) {}
       }
 
-      function toggleCollapse(key) {
-        if (collapsed.has(key)) {
-          collapsed.delete(key);
+      function toggleLocalCollapse(key) {
+        if (localCollapsed.has(key)) {
+          localCollapsed.delete(key);
         } else {
-          collapsed.add(key);
+          localCollapsed.add(key);
         }
         saveCollapsed();
         render();
@@ -549,52 +695,82 @@
         return (text || "").toLowerCase().includes(q);
       }
 
-      function filterSessions(sessions) {
-        const q = searchQuery.trim().toLowerCase();
+      function isRedundantDetail(detail, winName, command) {
+        const d = (detail || "").trim();
+        if (!d || d === "~") return true;
+        const dl = d.toLowerCase();
+        if (winName && dl === winName.trim().toLowerCase()) return true;
+        if (command && dl === command.trim().toLowerCase()) return true;
+        return false;
+      }
+
+      function getNav() {
+        return (snapshot && snapshot.nav) || {
+          prefix_enabled: true,
+          prefix_pending: false,
+          active: false,
+          mode: "windows",
+          cursor_key: null,
+          collapsed_keys: [],
+          filter_active: false,
+          filter_query: "",
+          shortcuts: {},
+        };
+      }
+
+      function effectiveFilter() {
+        const nav = getNav();
+        if (nav.active && nav.mode === "attention") return "attention";
+        return statusFilter;
+      }
+
+      function effectiveQuery() {
+        const nav = getNav();
+        if (nav.active) return nav.filter_query || "";
+        return searchQuery || "";
+      }
+
+      function effectiveCollapsedSet() {
+        const nav = getNav();
+        if (nav.active) return new Set(nav.collapsed_keys || []);
+        return localCollapsed;
+      }
+
+      function filterSessions(sessions, filterMode, qRaw) {
+        const q = (qRaw || "").trim().toLowerCase();
         const filtered = [];
 
         for (const sess of sessions) {
-          if (statusFilter === "working" && sess.working_count <= 0) continue;
-          if (statusFilter === "attention" && sess.attention_count <= 0) continue;
+          if (filterMode === "working" && sess.working_count <= 0) continue;
+          if (filterMode === "attention" && sess.attention_count <= 0) continue;
 
           const sessMatch = matchesQuery(sess.name, q) || matchesQuery(sess.session_id, q);
           const matchingWindows = [];
 
           for (const win of sess.windows || []) {
-            if (statusFilter === "working" && win.working_count <= 0) continue;
-            if (statusFilter === "attention" && win.attention_count <= 0) continue;
+            if (filterMode === "working" && win.working_count <= 0) continue;
+            if (filterMode === "attention" && win.attention_count <= 0) continue;
 
             const winMatch =
               sessMatch ||
               matchesQuery(win.name, q) ||
               matchesQuery(String(win.window_index), q);
 
-            const matchingPanes = (win.panes || []).filter((pane) => {
-              if (statusFilter === "working" && pane.status !== "working") {
-                return winMatch && !q;
-              }
-              if (statusFilter === "attention" && pane.status !== "attention") {
-                return win.attention_count > 0 && !q;
-              }
-              if (winMatch) return true;
-              return (
+            const paneMatch = (win.panes || []).some(
+              (pane) =>
                 matchesQuery(pane.command, q) ||
                 matchesQuery(pane.display_title, q) ||
                 matchesQuery(pane.title, q) ||
                 matchesQuery(pane.path, q) ||
                 matchesQuery(pane.pane_id, q)
-              );
-            });
+            );
 
-            if (winMatch || matchingPanes.length > 0) {
-              matchingWindows.push({
-                ...win,
-                panes: q ? (matchingPanes.length > 0 ? matchingPanes : win.panes) : win.panes,
-              });
+            if (winMatch || paneMatch) {
+              matchingWindows.push(win);
             }
           }
 
-          if (matchingWindows.length > 0 || (sessMatch && statusFilter === "all")) {
+          if (matchingWindows.length > 0 || (sessMatch && filterMode === "all")) {
             filtered.push({ ...sess, windows: matchingWindows });
           }
         }
@@ -644,11 +820,8 @@
         input.addEventListener("click", (e) => e.stopPropagation());
         input.addEventListener("keydown", (e) => {
           e.stopPropagation();
-          if (e.key === "Enter") {
-            finish(true);
-          } else if (e.key === "Escape") {
-            finish(false);
-          }
+          if (e.key === "Enter") finish(true);
+          else if (e.key === "Escape") finish(false);
         });
         input.addEventListener("blur", () => finish(false));
 
@@ -661,98 +834,157 @@
 
       function render() {
         const container = document.getElementById("treeContainer");
+        const searchInput = document.getElementById("searchInput");
         const filterWork = document.getElementById("filterWork");
         const filterAttn = document.getElementById("filterAttn");
         const filterAll = document.getElementById("filterAll");
         const nextAttnBtn = document.getElementById("nextAttnBtn");
+        const footer = document.getElementById("footer");
         const statusText = document.getElementById("statusText");
-        const sourceBadge = document.getElementById("sourceBadge");
+        const prefixToggleBtn = document.getElementById("prefixToggleBtn");
+
+        const nav = getNav();
+        const filterMode = effectiveFilter();
+        const query = effectiveQuery();
+        const collapsedSet = effectiveCollapsedSet();
+        const showShortcuts = nav.active || webviewHasKeyFocus;
+
+        if (nav.active) {
+          searchInput.value = nav.filter_query || "";
+        }
+        searchInput.classList.toggle("nav-filter-active", Boolean(nav.active && nav.filter_active));
 
         const workSessions = snapshot ? snapshot.working_sessions || 0 : 0;
         const attnSessions = snapshot ? snapshot.attention_sessions || 0 : 0;
         const totalAttnWin = snapshot ? snapshot.total_attention_windows || 0 : 0;
 
-        filterAll.textContent = snapshot ? `All (${snapshot.total_sessions || 0})` : "All";
-        filterWork.textContent = `Working ${workSessions}`;
+        filterAll.textContent = snapshot ? `All ${snapshot.total_sessions || 0}` : "All";
+        filterWork.textContent = `Work ${workSessions}`;
         filterAttn.textContent = `Attn ${attnSessions}`;
 
-        filterAll.classList.toggle("active", statusFilter === "all");
-        filterWork.classList.toggle("active", statusFilter === "working");
+        filterAll.classList.toggle("active", filterMode === "all");
+        filterWork.classList.toggle("active", filterMode === "working");
         filterWork.classList.toggle("has-items", workSessions > 0);
-        filterAttn.classList.toggle("active", statusFilter === "attention");
+        filterAttn.classList.toggle("active", filterMode === "attention");
         filterAttn.classList.toggle("has-items", attnSessions > 0);
 
         nextAttnBtn.style.display = totalAttnWin > 0 ? "inline-flex" : "none";
         if (totalAttnWin > 0) {
-          nextAttnBtn.textContent = `Next Attn (${totalAttnWin})`;
+          nextAttnBtn.textContent = `Next (${totalAttnWin}) ▸`;
         }
+
+        prefixToggleBtn.textContent = nav.prefix_enabled ? "^B:ON" : "^B:OFF";
+        prefixToggleBtn.classList.toggle("on", Boolean(nav.prefix_enabled));
+
+        footer.classList.toggle("nav-mode", Boolean(nav.active));
+        footer.classList.toggle("prefix-mode", Boolean(!nav.active && nav.prefix_pending));
 
         if (!snapshot) {
           statusText.textContent = "Connecting...";
-          sourceBadge.textContent = "";
           container.innerHTML = '<div class="empty-state">Loading tmux sessions...</div>';
           return;
         }
 
-        statusText.textContent = `${snapshot.total_sessions} session${snapshot.total_sessions === 1 ? "" : "s"}`;
-        sourceBadge.textContent =
-          snapshot.source === "tmux-cc"
-            ? "tmux -CC"
-            : snapshot.source === "local-cli"
-              ? "local tmux"
-              : "idle";
+        if (nav.active) {
+          statusText.textContent = nav.filter_active
+            ? `FILTER: /${nav.filter_query}  (Enter lock · Esc clear)`
+            : "0-9 jump · j/k move · h/l fold · / filter · Enter go · Esc";
+        } else if (nav.prefix_pending) {
+          statusText.textContent = "^B -> w windows · s sessions · a next · A attn · ^B literal";
+        } else {
+          const srcLabel =
+            snapshot.source === "tmux-cc"
+              ? "tmux -CC"
+              : snapshot.source === "local-cli"
+                ? "local · click to -CC"
+                : "idle";
+          statusText.textContent = `${snapshot.total_sessions} sess · ${srcLabel}`;
+        }
 
         container.innerHTML = "";
+        lastVisibleItems = [];
 
         if (errorToast) {
           const errDiv = document.createElement("div");
-          errDiv.className = "banner error";
+          errDiv.className = "error-banner";
           errDiv.textContent = errorToast;
           container.appendChild(errDiv);
         }
 
-        if (snapshot.message) {
-          const msgDiv = document.createElement("div");
-          msgDiv.className = "banner";
-          msgDiv.textContent = snapshot.message;
-          container.appendChild(msgDiv);
-        }
-
-        const sessions = filterSessions(snapshot.sessions || []);
+        const sessions = filterSessions(snapshot.sessions || [], filterMode, query);
         if (sessions.length === 0) {
           const empty = document.createElement("div");
           empty.className = "empty-state";
           if ((snapshot.sessions || []).length === 0) {
             empty.innerHTML =
-              "No tmux sessions found.<br/>Start a control-mode session in iTerm2:<br/><code>tmux -CC new -A -s main</code>";
+              "No tmux sessions found.<br/><code>tmux -CC new -A -s main</code>";
           } else {
-            empty.textContent = "No sessions match the current filter.";
+            empty.textContent = "No matching sessions.";
           }
           container.appendChild(empty);
           return;
         }
 
-        const forceExpand = Boolean(searchQuery.trim()) || statusFilter !== "all";
+        const forceExpand = Boolean(query.trim()) || filterMode !== "all";
+        const activeCursorKey = nav.active ? nav.cursor_key : (webviewHasKeyFocus ? localCursorKey : null);
+        let shortcutCounter = 0;
+
+        function nextShortcutFor(rowKey) {
+          if (nav.active && nav.shortcuts && Object.prototype.hasOwnProperty.call(nav.shortcuts, rowKey)) {
+            return nav.shortcuts[rowKey];
+          }
+          if (shortcutCounter < 10) {
+            return String(shortcutCounter++);
+          }
+          return null;
+        }
 
         for (const sess of sessions) {
           const sessBlock = document.createElement("div");
           sessBlock.className = "session-block";
 
           const sessKey = `s:${sess.connection_id || ""}:${sess.session_id}`;
-          const sessCollapsed = !forceExpand && collapsed.has(sessKey);
+          const sessCollapsed = !forceExpand && collapsedSet.has(sessKey);
+          const activeWin =
+            (sess.windows || []).find((w) => w.tmux_active) || (sess.windows || [])[0];
+          const sessShortcut = nextShortcutFor(sessKey);
+
+          lastVisibleItems.push({
+            key: sessKey,
+            kind: "session",
+            parentKey: null,
+            expandable: (sess.windows || []).length > 0,
+            expanded: !sessCollapsed,
+            shortcut: sessShortcut,
+            target: {
+              connection_id: sess.connection_id,
+              session_id: sess.session_id,
+              window_id: activeWin ? activeWin.window_id : null,
+              pane_id: null,
+            },
+          });
 
           const sessRow = document.createElement("div");
           sessRow.className = "row session-row";
+          sessRow.dataset.rowKey = sessKey;
           if (sess.attention_count > 0) sessRow.classList.add("has-attn");
           if (sess.working_count > 0) sessRow.classList.add("has-work");
-          sessRow.title = `Session ${sess.name} (${sess.session_id})${sess.iterm_attached ? " — attached in iTerm2" : " — click to switch"}`;
+          if (activeCursorKey === sessKey) sessRow.classList.add("nav-cursor");
+          sessRow.title = `Session ${sess.name} (${sess.session_id}) · ${(sess.windows || []).length} win`;
+
+          if (showShortcuts && sessShortcut !== null) {
+            const sc = document.createElement("span");
+            sc.className = "shortcut-tag";
+            sc.textContent = `(${sessShortcut})`;
+            sessRow.appendChild(sc);
+          }
 
           const chevron = document.createElement("span");
           chevron.className = "chevron";
           chevron.textContent = sessCollapsed ? "▸" : "▾";
           chevron.addEventListener("click", (e) => {
             e.stopPropagation();
-            toggleCollapse(sessKey);
+            toggleLocalCollapse(sessKey);
           });
           sessRow.appendChild(chevron);
 
@@ -780,36 +1012,28 @@
             const label = document.createElement("span");
             label.className = "label";
             label.textContent = sess.name;
+            if (sessCollapsed && (sess.windows || []).length > 0) {
+              const cnt = document.createElement("span");
+              cnt.className = "pane-count";
+              cnt.textContent = `${sess.windows.length}w`;
+              label.appendChild(cnt);
+            }
             sessRow.appendChild(label);
 
             const badges = document.createElement("span");
             badges.className = "badges";
             if (sess.attention_count > 0) {
-              badges.appendChild(
-                makeBadge(
-                  `ATTN ${sess.attention_count}`,
-                  "attn",
-                  `${sess.attention_count} window(s) need attention`
-                )
-              );
+              badges.appendChild(makeBadge(`ATTN ${sess.attention_count}`, "attn", "Needs attention"));
             }
             if (sess.working_count > 0) {
-              badges.appendChild(
-                makeBadge(
-                  `WORK ${sess.working_count}`,
-                  "work",
-                  `${sess.working_count} active working pane(s)`
-                )
-              );
+              badges.appendChild(makeBadge(`WORK ${sess.working_count}`, "work", "Working"));
             }
-            if (badges.childNodes.length > 0) {
-              sessRow.appendChild(badges);
-            }
+            if (badges.childNodes.length > 0) sessRow.appendChild(badges);
 
             const actions = document.createElement("span");
             actions.className = "row-actions";
             actions.appendChild(
-              makeActionBtn("+", "New window in session", () => {
+              makeActionBtn("+", "New window", () => {
                 sendAction({
                   action: "new_window",
                   connection_id: sess.connection_id,
@@ -843,8 +1067,6 @@
           sessRow.addEventListener("click", () => {
             if (isEditingSession) return;
             blurActiveControl();
-            const activeWin =
-              (sess.windows || []).find((w) => w.tmux_active) || (sess.windows || [])[0];
             sendAction({
               action: "activate",
               connection_id: sess.connection_id,
@@ -857,35 +1079,80 @@
           sessBlock.appendChild(sessRow);
 
           if (!sessCollapsed) {
-            for (const win of sess.windows || []) {
+            const winList = sess.windows || [];
+            for (let wIdx = 0; wIdx < winList.length; wIdx++) {
+              const win = winList[wIdx];
+              const isLastWin = wIdx === winList.length - 1;
               const winKey = `w:${sess.connection_id || ""}:${sess.session_id}:${win.window_id}`;
               const panes = win.panes || [];
-              const hasMultiplePanes = panes.length > 1;
-              const winCollapsed = !forceExpand && collapsed.has(winKey);
+              const multiPane = panes.length > 1;
+              const solePane = panes.length === 1 ? panes[0] : null;
+              const winCollapsed = !forceExpand && collapsedSet.has(winKey);
               const winFocused = panes.some((p) => p.iterm_focused);
+              const winShortcut = nextShortcutFor(winKey);
+
+              lastVisibleItems.push({
+                key: winKey,
+                kind: "window",
+                parentKey: sessKey,
+                expandable: multiPane,
+                expanded: multiPane && !winCollapsed,
+                shortcut: winShortcut,
+                target: {
+                  connection_id: sess.connection_id,
+                  session_id: sess.session_id,
+                  window_id: win.window_id,
+                  pane_id: solePane ? solePane.pane_id : null,
+                },
+              });
 
               const winRow = document.createElement("div");
               winRow.className = "row window-row";
-              if (winFocused && winCollapsed) winRow.classList.add("focused");
-              winRow.title = `Window ${win.window_index}: ${win.name} (${win.window_id})${win.iterm_visible ? "" : " — hidden from tab bar"}`;
+              winRow.dataset.rowKey = winKey;
+              if (winFocused && (!multiPane || winCollapsed)) winRow.classList.add("focused");
+              if (activeCursorKey === winKey) winRow.classList.add("nav-cursor");
 
-              const winChev = document.createElement("span");
-              winChev.className = "chevron" + (panes.length === 0 ? " placeholder" : "");
-              winChev.textContent = winCollapsed ? "▸" : "▾";
-              winChev.addEventListener("click", (e) => {
-                e.stopPropagation();
-                toggleCollapse(winKey);
-              });
-              winRow.appendChild(winChev);
+              const winTooltip = [
+                `Window ${win.window_index}: ${win.name} (${win.window_id})`,
+                solePane && solePane.path ? `Path: ${solePane.path}` : "",
+                solePane && solePane.title ? `Title: ${solePane.title}` : "",
+                solePane && solePane.status_reason ? `State: ${solePane.status_reason}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n");
+              winRow.title = winTooltip;
+
+              if (showShortcuts && winShortcut !== null) {
+                const sc = document.createElement("span");
+                sc.className = "shortcut-tag";
+                sc.textContent = `(${winShortcut})`;
+                winRow.appendChild(sc);
+              }
+
+              if (multiPane) {
+                const winChev = document.createElement("span");
+                winChev.className = "chevron";
+                winChev.textContent = winCollapsed ? "▸" : "▾";
+                winChev.addEventListener("click", (e) => {
+                  e.stopPropagation();
+                  toggleLocalCollapse(winKey);
+                });
+                winRow.appendChild(winChev);
+              } else {
+                const branch = document.createElement("span");
+                branch.className = "tree-branch";
+                branch.textContent = isLastWin ? "└" : "├";
+                winRow.appendChild(branch);
+              }
 
               const winDot = document.createElement("span");
-              if (win.status === "attention") {
-                winDot.className = "dot attn";
-              } else if (win.status === "working") {
-                winDot.className = "dot work";
-              } else {
-                winDot.className = "dot idle";
-              }
+              winDot.className =
+                "dot " +
+                (win.status === "attention"
+                  ? "attn"
+                  : win.status === "working"
+                    ? "work"
+                    : "idle");
               winRow.appendChild(winDot);
 
               const isEditingWin =
@@ -912,23 +1179,31 @@
                 idxSpan.textContent = `${win.window_index}:`;
                 winLabel.appendChild(idxSpan);
                 winLabel.appendChild(document.createTextNode(win.name));
+
+                if (solePane && !isRedundantDetail(solePane.display_title, win.name, solePane.command)) {
+                  const detail = document.createElement("span");
+                  detail.className = "inline-detail";
+                  detail.textContent = `· ${solePane.display_title}`;
+                  winLabel.appendChild(detail);
+                } else if (multiPane) {
+                  const pc = document.createElement("span");
+                  pc.className = "pane-count";
+                  pc.textContent = `[${panes.length}p]`;
+                  winLabel.appendChild(pc);
+                }
                 winRow.appendChild(winLabel);
 
                 const winBadges = document.createElement("span");
                 winBadges.className = "badges";
                 if (sess.iterm_attached && !win.iterm_visible) {
-                  winBadges.appendChild(
-                    makeBadge("hidden", "hidden-tag", "Window is hidden from the iTerm2 tab bar")
-                  );
+                  winBadges.appendChild(makeBadge("hid", "hidden-tag", "Hidden from tab bar"));
                 }
                 if (win.attention_count > 0) {
                   winBadges.appendChild(makeBadge("ATTN", "attn", "Needs attention"));
-                } else if (win.working_count > 0 && (winCollapsed || !hasMultiplePanes)) {
-                  winBadges.appendChild(makeBadge("WORK", "work", "Running task"));
+                } else if (win.working_count > 0) {
+                  winBadges.appendChild(makeBadge("WORK", "work", "Working"));
                 }
-                if (winBadges.childNodes.length > 0) {
-                  winRow.appendChild(winBadges);
-                }
+                if (winBadges.childNodes.length > 0) winRow.appendChild(winBadges);
 
                 const winActions = document.createElement("span");
                 winActions.className = "row-actions";
@@ -936,7 +1211,7 @@
                   winActions.appendChild(
                     makeActionBtn(
                       win.iterm_visible ? "◉" : "◎",
-                      win.iterm_visible ? "Hide tab from tab bar" : "Show tab in tab bar",
+                      win.iterm_visible ? "Hide tab" : "Show tab",
                       () => {
                         sendAction({
                           action: "toggle_visibility",
@@ -979,33 +1254,69 @@
                   connection_id: sess.connection_id,
                   session_id: sess.session_id,
                   window_id: win.window_id,
-                  pane_id: null,
+                  pane_id: solePane ? solePane.pane_id : null,
                 });
               });
 
               sessBlock.appendChild(winRow);
 
-              if (!winCollapsed) {
-                for (const pane of panes) {
+              // Compact choose-tree rule: only render child rows when window has multiple split panes.
+              if (multiPane && !winCollapsed) {
+                for (let pIdx = 0; pIdx < panes.length; pIdx++) {
+                  const pane = panes[pIdx];
+                  const isLastPane = pIdx === panes.length - 1;
+                  const paneKey = `p:${sess.connection_id || ""}:${sess.session_id}:${win.window_id}:${pane.pane_id}`;
+                  const paneShortcut = nextShortcutFor(paneKey);
+
+                  lastVisibleItems.push({
+                    key: paneKey,
+                    kind: "pane",
+                    parentKey: winKey,
+                    expandable: false,
+                    expanded: false,
+                    shortcut: paneShortcut,
+                    target: {
+                      connection_id: sess.connection_id,
+                      session_id: sess.session_id,
+                      window_id: win.window_id,
+                      pane_id: pane.pane_id,
+                    },
+                  });
+
                   const paneRow = document.createElement("div");
                   paneRow.className = "row pane-row";
+                  paneRow.dataset.rowKey = paneKey;
                   if (pane.iterm_focused) paneRow.classList.add("focused");
-                  const tooltipParts = [
+                  if (activeCursorKey === paneKey) paneRow.classList.add("nav-cursor");
+                  paneRow.title = [
                     `Pane ${pane.pane_id} (${pane.command || "shell"})`,
                     pane.path ? `Path: ${pane.path}` : "",
                     pane.title ? `Title: ${pane.title}` : "",
                     pane.status_reason ? `State: ${pane.status_reason}` : "",
-                  ].filter(Boolean);
-                  paneRow.title = tooltipParts.join("\n");
+                  ]
+                    .filter(Boolean)
+                    .join("\n");
+
+                  if (showShortcuts && paneShortcut !== null) {
+                    const sc = document.createElement("span");
+                    sc.className = "shortcut-tag";
+                    sc.textContent = `(${paneShortcut})`;
+                    paneRow.appendChild(sc);
+                  }
+
+                  const pBranch = document.createElement("span");
+                  pBranch.className = "tree-branch";
+                  pBranch.textContent = isLastPane ? "└" : "├";
+                  paneRow.appendChild(pBranch);
 
                   const paneDot = document.createElement("span");
-                  if (pane.status === "attention") {
-                    paneDot.className = "dot attn";
-                  } else if (pane.status === "working") {
-                    paneDot.className = "dot work";
-                  } else {
-                    paneDot.className = "dot idle";
-                  }
+                  paneDot.className =
+                    "dot " +
+                    (pane.status === "attention"
+                      ? "attn"
+                      : pane.status === "working"
+                        ? "work"
+                        : "idle");
                   paneRow.appendChild(paneDot);
 
                   const cmdBadge = document.createElement("span");
@@ -1015,7 +1326,10 @@
 
                   const paneLabel = document.createElement("span");
                   paneLabel.className = "label";
-                  paneLabel.textContent = pane.display_title || pane.pane_id;
+                  paneLabel.textContent =
+                    pane.display_title && pane.display_title !== "~"
+                      ? pane.display_title
+                      : pane.pane_id;
                   paneRow.appendChild(paneLabel);
 
                   paneRow.addEventListener("click", () => {
@@ -1037,14 +1351,33 @@
 
           container.appendChild(sessBlock);
         }
+
+        if (activeCursorKey) {
+          const cursorEl = container.querySelector(`[data-row-key="${CSS.escape(activeCursorKey)}"]`);
+          if (cursorEl) {
+            cursorEl.scrollIntoView({ block: "nearest" });
+          }
+        }
+      }
+
+      function applySnapshot(nextSnap) {
+        if (nextSnap && nextSnap.version) {
+          if (initialVersion === null) {
+            initialVersion = nextSnap.version;
+          } else if (nextSnap.version !== initialVersion) {
+            window.location.reload();
+            return;
+          }
+        }
+        snapshot = nextSnap;
+        if (!editingTarget) render();
       }
 
       async function fetchTreeOnce() {
         try {
           const res = await fetch("/api/tree", { cache: "no-store" });
           if (!res.ok) return;
-          snapshot = await res.json();
-          if (!editingTarget) render();
+          applySnapshot(await res.json());
         } catch (_) {}
       }
 
@@ -1057,8 +1390,7 @@
           sse = new EventSource("/api/events");
           sse.onmessage = (ev) => {
             try {
-              snapshot = JSON.parse(ev.data);
-              if (!editingTarget) render();
+              applySnapshot(JSON.parse(ev.data));
             } catch (_) {}
           };
           sse.onerror = () => {
@@ -1079,6 +1411,105 @@
         }
       }
 
+      function setAllSessionsCollapsed(collapseAll) {
+        if (!snapshot) return;
+        for (const sess of snapshot.sessions || []) {
+          const key = `s:${sess.connection_id || ""}:${sess.session_id}`;
+          if (collapseAll) localCollapsed.add(key);
+          else localCollapsed.delete(key);
+        }
+        saveCollapsed();
+        sendAction({ action: "nav_mode", mode: collapseAll ? "sessions" : "windows" });
+        render();
+      }
+
+      // Direct keyboard `choose-tree` navigation when the WebView itself has focus.
+      const treeContainer = document.getElementById("treeContainer");
+      treeContainer.addEventListener("focus", () => {
+        webviewHasKeyFocus = true;
+        if (!localCursorKey && lastVisibleItems.length > 0) {
+          localCursorKey = lastVisibleItems[0].key;
+        }
+        render();
+      });
+      treeContainer.addEventListener("blur", () => {
+        webviewHasKeyFocus = false;
+        render();
+      });
+      treeContainer.addEventListener("keydown", (e) => {
+        if (editingTarget) return;
+        const items = lastVisibleItems;
+        if (e.key === "/") {
+          e.preventDefault();
+          document.getElementById("searchInput").focus();
+          return;
+        }
+        if (e.key === "s") {
+          e.preventDefault();
+          setAllSessionsCollapsed(true);
+          return;
+        }
+        if (e.key === "w") {
+          e.preventDefault();
+          setAllSessionsCollapsed(false);
+          return;
+        }
+        if (e.key === "Escape" || e.key === "q") {
+          e.preventDefault();
+          blurActiveControl();
+          sendAction({ action: "nav_cancel" });
+          return;
+        }
+        if (!items.length) return;
+
+        if (e.key >= "0" && e.key <= "9" && !e.metaKey && !e.ctrlKey) {
+          const match = items.find((it) => it.shortcut === e.key);
+          if (match) {
+            e.preventDefault();
+            blurActiveControl();
+            sendAction({ action: "activate", ...match.target });
+          }
+          return;
+        }
+
+        let idx = items.findIndex((it) => it.key === localCursorKey);
+        if (idx < 0) idx = 0;
+        const cur = items[idx];
+
+        if (e.key === "j" || e.key === "ArrowDown") {
+          e.preventDefault();
+          localCursorKey = items[(idx + 1) % items.length].key;
+          render();
+        } else if (e.key === "k" || e.key === "ArrowUp") {
+          e.preventDefault();
+          localCursorKey = items[(idx - 1 + items.length) % items.length].key;
+          render();
+        } else if (e.key === "l" || e.key === "ArrowRight") {
+          e.preventDefault();
+          if (cur.expandable && !cur.expanded) {
+            toggleLocalCollapse(cur.key);
+          } else if (cur.expandable && idx + 1 < items.length && items[idx + 1].parentKey === cur.key) {
+            localCursorKey = items[idx + 1].key;
+            render();
+          }
+        } else if (e.key === "h" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          if (cur.expandable && cur.expanded) {
+            toggleLocalCollapse(cur.key);
+          } else if (cur.parentKey) {
+            localCursorKey = cur.parentKey;
+            render();
+          }
+        } else if (e.key === " ") {
+          e.preventDefault();
+          if (cur.expandable) toggleLocalCollapse(cur.key);
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          blurActiveControl();
+          sendAction({ action: "activate", ...cur.target });
+        }
+      });
+
       document.getElementById("searchInput").addEventListener("input", (e) => {
         searchQuery = e.target.value || "";
         render();
@@ -1090,7 +1521,23 @@
           searchQuery = "";
           blurActiveControl();
           render();
+        } else if (e.key === "Enter" && lastVisibleItems.length > 0) {
+          e.preventDefault();
+          const targetItem =
+            lastVisibleItems.find((it) => it.kind !== "session") || lastVisibleItems[0];
+          blurActiveControl();
+          sendAction({ action: "activate", ...targetItem.target });
         }
+      });
+
+      document.getElementById("modeSessionsBtn").addEventListener("click", () => {
+        blurActiveControl();
+        setAllSessionsCollapsed(true);
+      });
+
+      document.getElementById("modeWindowsBtn").addEventListener("click", () => {
+        blurActiveControl();
+        setAllSessionsCollapsed(false);
       });
 
       document.getElementById("refreshBtn").addEventListener("click", () => {
@@ -1109,6 +1556,12 @@
       document.getElementById("nextAttnBtn").addEventListener("click", () => {
         blurActiveControl();
         sendAction({ action: "next_attention" });
+      });
+
+      document.getElementById("prefixToggleBtn").addEventListener("click", () => {
+        const nav = getNav();
+        blurActiveControl();
+        sendAction({ action: "set_prefix_enabled", enabled: !nav.prefix_enabled });
       });
 
       fetchTreeOnce();
