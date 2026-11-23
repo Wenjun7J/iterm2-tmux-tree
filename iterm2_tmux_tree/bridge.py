@@ -148,9 +148,6 @@ class TmuxTreeBridge:
                 if norm_win and tab_id:
                     visible_tabs[(conn_id, norm_win)] = tab
                     tab_ids[(conn_id, norm_win)] = tab_id
-                    if conn_id is not None and (None, norm_win) not in visible_tabs:
-                        visible_tabs[(None, norm_win)] = tab
-                        tab_ids[(None, norm_win)] = tab_id
 
                 for session in getattr(tab, "sessions", []) or []:
                     sess_id = getattr(session, "session_id", None)
@@ -170,9 +167,6 @@ class TmuxTreeBridge:
                         seen_pane_keys.add(pane_key)
                         pane_sessions[pane_key] = session
                         pane_info[pane_key] = (sess_id, is_focused)
-                        if conn_id is not None and (None, norm_pane) not in pane_sessions:
-                            pane_sessions[(None, norm_pane)] = session
-                            pane_info[(None, norm_pane)] = (sess_id, is_focused)
 
                         try:
                             raw_bell = await session.async_get_variable("bellCount")
@@ -529,8 +523,8 @@ class TmuxTreeBridge:
         *,
         target_window_id: Optional[str] = None,
     ) -> int:
-        """Pull any tmux tabs that opened in stray OS windows back into `host_window_id`."""
-        if not host_window_id:
+        """Pull stray tabs belonging to `conn_id` back into `host_window_id`."""
+        if not host_window_id or not conn_id:
             return 0
         app = await self._get_app()
         windows = self._iter_windows(app)
@@ -547,9 +541,9 @@ class TmuxTreeBridge:
             if getattr(other_win, "window_id", None) == host_window_id:
                 continue
             for tab in getattr(other_win, "tabs", []) or []:
-                tab_conn = getattr(tab, "tmux_connection_id", None)
+                tab_conn = getattr(tab, "tmux_connection_id", None) or None
                 tab_win = normalize_window_id(getattr(tab, "tmux_window_id", None))
-                if (conn_id and tab_conn == conn_id) or (norm_target and tab_win == norm_target):
+                if tab_conn == conn_id and (norm_target is None or tab_win == norm_target):
                     stray_tabs.append(tab)
 
         if not stray_tabs:

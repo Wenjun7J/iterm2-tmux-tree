@@ -333,6 +333,65 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         # Must NOT have called set_window_visible(True) on an already-materialized tab.
         self.assertEqual(conn.visibility_calls, [])
 
+    async def test_consolidate_does_not_steal_matching_window_id_from_other_connection(self) -> None:
+        local_sess = FakeSession("iterm-local-7", {"tmuxWindowPane": 7, "bellCount": 0})
+        local_tab = FakeTab("tab-local-7", "local", "@7", [local_sess], local_sess)
+        host_win = FakeWindow([local_tab], current_tab=local_tab, window_id="pty-HOST-WIN")
+
+        ssh_sess = FakeSession("iterm-ssh-7", {"tmuxWindowPane": 7, "bellCount": 0})
+        ssh_tab = FakeTab("tab-ssh-7", "ssh-remote", "@7", [ssh_sess], ssh_sess)
+        ssh_win = FakeWindow([ssh_tab], current_tab=ssh_tab, window_id="pty-SSH-WIN")
+
+        app = FakeApp([host_win, ssh_win])
+        local_panes = SEP.join(
+            (
+                "$0", "local-sess", "1", "", "@7", "1", "local-win", "1", "0", "0", "", "",
+                "%7", "1", "1", "201", "zsh", "/Users/dev", "local",
+            )
+        )
+        ssh_panes = SEP.join(
+            (
+                "$0", "ssh-sess", "1", "", "@7", "1", "ssh-win", "1", "0", "0", "", "",
+                "%7", "1", "1", "301", "zsh", "/home/dev", "remote",
+            )
+        )
+        local_conn = FakeTmuxConnection(
+            "local",
+            attached_session="$0",
+            panes_output=local_panes,
+            server_pid="111",
+            socket_path="/tmp/tmux-local",
+        )
+        ssh_conn = FakeTmuxConnection(
+            "ssh-remote",
+            attached_session="$0",
+            panes_output=ssh_panes,
+            server_pid="222",
+            socket_path="/tmp/tmux-ssh",
+        )
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [local_conn, ssh_conn]))
+
+        # Consolidating `@7` for `"local"` MUST NOT touch `"ssh-remote"`'s `@7` tab.
+        moved = await bridge._consolidate_tabs_into_host_window(
+            "pty-HOST-WIN", "local", target_window_id="@7"
+        )
+        self.assertEqual(moved, 0)
+        self.assertEqual(host_win.set_tabs_calls, [])
+
+        # Consolidating without a connection ID is also refused.
+        moved_none = await bridge._consolidate_tabs_into_host_window(
+            "pty-HOST-WIN", None, target_window_id="@7"
+        )
+        self.assertEqual(moved_none, 0)
+
+        # Hide ssh_tab and confirm collect_snapshot does NOT falsely mark ssh-remote @7 visible
+        # just because local @7 is visible.
+        ssh_win.tabs = []
+        snap = await bridge.collect_snapshot()
+        by_conn = {s.connection_id: s for s in snap.sessions}
+        self.assertTrue(by_conn["local"].windows[0].iterm_visible)
+        self.assertFalse(by_conn["ssh-remote"].windows[0].iterm_visible)
+
 
 if __name__ == "__main__":
     unittest.main()
