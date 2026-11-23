@@ -1,6 +1,6 @@
 [project]
 name = "iterm2-tmux-tree"
-version = "0.2.3"
+version = "0.2.4"
 description = "Native iTerm2 Toolbelt sidebar displaying a live tmux session, window, and pane tree for tmux -CC"
 readme = "README.md"
 license = { file = "LICENSE" }

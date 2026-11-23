@@ -70,10 +70,15 @@ def configure_logging() -> Optional[Path]:
         return None
 
 
-async def _ensure_iterm2_tmux_preferences(connection: Any) -> None:
-    """Enforce live in-memory iTerm2 preferences so tmux -CC stays inside the current window."""
-    set_pref = getattr(iterm2, "async_set_preference", None)
-    pref_key = getattr(iterm2, "PreferenceKey", None)
+async def _ensure_iterm2_tmux_preferences(
+    connection: Any,
+    *,
+    iterm2_module: Any = None,
+) -> None:
+    """Enforce live in-memory iTerm2 preferences using plain string keys for SDK compatibility."""
+    it = iterm2_module if iterm2_module is not None else iterm2
+    set_pref = getattr(it, "async_set_preference", None)
+    pref_key = getattr(it, "PreferenceKey", None)
     if set_pref is None:
         return
     desired = (
@@ -82,18 +87,22 @@ async def _ensure_iterm2_tmux_preferences(connection: Any) -> None:
         ("TMUX_DASHBOARD_LIMIT", "TmuxDashboardLimit", 100),
         (None, "OpenTmuxDashboardIfHiddenWindows", False),
     )
+    applied: list[str] = []
+    failed: list[str] = []
     for attr, raw_key, value in desired:
-        key = getattr(pref_key, attr, None) if (pref_key is not None and attr) else raw_key
-        if key is None:
-            key = raw_key
+        enum_member = getattr(pref_key, attr, None) if (pref_key is not None and attr) else None
+        key_val = getattr(enum_member, "value", enum_member) if enum_member is not None else raw_key
+        key_str = key_val if isinstance(key_val, str) else raw_key
         try:
-            await set_pref(connection, key, value)
+            await set_pref(connection, key_str, value)
+            applied.append(f"{key_str}={value}")
         except Exception as exc:
-            logger.warning("Could not set live iTerm2 preference %s=%r: %s", raw_key, value, exc)
-    logger.info(
-        "Verified live iTerm2 tmux preferences "
-        "(OpenTmuxWindowsIn=2, AutoHide=True, DashboardLimit=100, DashboardIfHidden=False)"
-    )
+            failed.append(key_str)
+            logger.warning("Could not set live iTerm2 preference %s=%r: %s", key_str, value, exc)
+    if applied:
+        logger.info("Applied live iTerm2 tmux preferences: %s", ", ".join(applied))
+    if failed:
+        logger.warning("Failed to apply live iTerm2 tmux preferences: %s", ", ".join(failed))
 
 
 def _snapshot_fingerprint(payload: Dict[str, Any]) -> str:
