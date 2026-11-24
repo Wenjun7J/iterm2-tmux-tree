@@ -66,7 +66,7 @@ def _matches_query(text: str, query: str) -> bool:
 class TreeNavController:
     """Drives compact `choose-tree` cursor movement, collapse/expand, filter, and `0-9` jump."""
 
-    def __init__(self, *, prefix_enabled: bool = True) -> None:
+    def __init__(self, *, prefix_enabled: bool = False) -> None:
         self.prefix_enabled: bool = prefix_enabled
         self.prefix_pending: bool = False
         self.active: bool = False

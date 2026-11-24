@@ -15,15 +15,16 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
 - **Live Session Status Badges (`WORK` & `ATTN`)**:
   - **Working (`WORK N`)**: Detects active AI coding agent spinners (Codex, Claude Code, etc. via non-blank Braille spinners in `pane_title`) as well as running foreground commands (`ninja`, `make`, `cargo`, `pytest`, `python3`, etc.), rolling counts up to both window and session rows.
   - **Needs Attention (`ATTN N`)**: Detects tmux `window_bell_flag`, `@agent_notify_groups` unread notifications, prompt-waiting titles, and live iTerm2 per-pane `bellCount` increments on unfocused tabs, with a one-click **`Next Attn`** jump button.
-- **Compact `choose-tree` Layout**: Single-pane windows render on **one concise line** (`1: ssh · task title`), expanding child pane rows only for multi-pane splits (`[2p]`).
-- **`Ctrl+b w` / `Ctrl+b s` Keyboard Navigation**: Intercepts `Ctrl+b` chords directly from any iTerm2 terminal pane (toggleable via `^B:ON/OFF` in the footer) so you can navigate the Toolbelt tree hands-free just like `tmux choose-tree`:
-  - `Ctrl+b w`: Open expanded window tree (`choose-tree -Zw`) with `(0)`–`(9)` quick-jump indices.
-  - `Ctrl+b s`: Open collapsed session tree (`choose-tree -Zs`).
-  - `Ctrl+b a`: Jump immediately to the oldest unread attention window.
-  - `Ctrl+b A`: Open attention-only tree view.
-  - `Ctrl+b Ctrl+b`: Forward a literal `Ctrl+b` (`\x02`) to the active terminal pane.
-  - Inside tree navigation: `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
-- **Quick Tree Controls**: Search/filter input, `s`/`w` collapse/expand buttons, `All` / `Work` / `Attn` filter pills, show/hide native tabs from the tab bar (`◉`/`◎`), create new window (`+`), and inline rename (`✎` or double-click).
+- **Compact `choose-tree` Layout & Single-Active-Window Mode**: Single-pane windows render on **one concise line** (`1: ssh · task title`), expanding child pane rows only for multi-pane splits (`[2p]`). Only the currently active tmux window stays visible in your iTerm2 window; inactive tmux windows are automatically hidden in the background so your tab bar stays clean.
+- **`choose-tree` Keyboard Navigation (`Ctrl+b w` / `Ctrl+b s`)**:
+  - **Recommended (Zero-Race Native iTerm2 Leader Key)**: Configure iTerm2's native **Leader** shortcut (`Settings → Keys → Key Bindings → Leader = Ctrl+B`) and map Leader sequences to **Invoke Script Function**:
+    - `Leader + w` → `tmux_tree_choose_windows()` (`choose-tree -Zw`, expanded windows with `(0)`–`(9)` quick-jump indices)
+    - `Leader + s` → `tmux_tree_choose_sessions()` (`choose-tree -Zs`, collapsed sessions)
+    - `Leader + a` → `tmux_tree_next_attention()` (jump immediately to oldest unread attention window)
+    - `Leader + A` → `tmux_tree_choose_attention()` (attention-only tree view)
+  - Because iTerm2 handles **Leader** synchronously inside its native event loop, fast two-key chords can never leak characters into active terminal or AI agent prompts (`^B:OFF` is therefore the safe default for Python-side `Ctrl+b` capture).
+  - Inside tree navigation (or when the Toolbelt panel is focused): `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
+- **Quick Tree Controls**: Search/filter input, `s`/`w` collapse/expand buttons, `All` / `Work` / `Attn` filter pills, show/hide native tabs (`◉`/`◎`), create new window (`+`), and inline rename (`✎`).
 
 ## Requirements
 
@@ -77,13 +78,18 @@ iterm2_tmux_tree/
 └── web/index.html           Self-contained compact Toolbelt WebView UI (dark & light mode)
 ```
 
-### Optional Custom Key Bindings (RPC)
+### Keyboard Shortcuts Setup (Native iTerm2 Leader Key + RPC)
 
-If you prefer a different trigger shortcut (or turn off `^B:ON` in the footer), the plugin also registers three iTerm2 Script Functions that can be bound under **Settings → Profiles → Keys → Invoke Script Function**:
+To avoid any async keystroke race when typing fast `Ctrl+b s` / `Ctrl+b w` chords inside active AI agent prompts, Python-side `Ctrl+b` interception defaults to **`^B:OFF`**. Instead, bind the plugin's registered `@iterm2.RPC` Script Functions using iTerm2's native **Leader** key (**Settings → Keys → Key Bindings**):
 
-- `tmux_tree_choose_windows()`
-- `tmux_tree_choose_sessions()`
-- `tmux_tree_next_attention()`
+1. Set **Leader** to `Ctrl+B` (or any preferred prefix).
+2. Add Key Bindings with Action **Invoke Script Function**:
+   - `Leader + w` → `tmux_tree_choose_windows()`
+   - `Leader + s` → `tmux_tree_choose_sessions()`
+   - `Leader + a` → `tmux_tree_next_attention()`
+   - `Leader + A` → `tmux_tree_choose_attention()`
+
+*(Optional: clicking `^B:OFF` in the Toolbelt footer enables experimental Python-side `Ctrl+b` capture without configuring Key Bindings.)*
 
 ### Known iTerm2 Constraints
 

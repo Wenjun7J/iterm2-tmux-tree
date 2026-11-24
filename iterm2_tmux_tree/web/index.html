@@ -617,7 +617,7 @@
 
     <div id="footer" class="footer">
       <span id="statusText" class="footer-left">Connecting...</span>
-      <button id="prefixToggleBtn" class="prefix-toggle on" title="Toggle Ctrl+b w/s/a/A interception in terminal">^B:ON</button>
+      <button id="prefixToggleBtn" class="prefix-toggle" title="Experimental Python Ctrl+b capture (recommended: use iTerm2 Settings -> Keys -> Leader + Invoke Script Function instead)">^B:OFF</button>
     </div>
   </div>
 
@@ -719,7 +719,7 @@
 
       function getNav() {
         return (snapshot && snapshot.nav) || {
-          prefix_enabled: true,
+          prefix_enabled: false,
           prefix_pending: false,
           active: false,
           mode: "windows",

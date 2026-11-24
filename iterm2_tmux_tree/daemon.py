@@ -120,7 +120,7 @@ async def run_daemon(connection: Any) -> None:
         )
 
     bridge = TmuxTreeBridge(connection, iterm2_module=iterm2)
-    nav = TreeNavController(prefix_enabled=True)
+    nav = TreeNavController(prefix_enabled=False)
     refresh_event = asyncio.Event()
     refresh_lock = asyncio.Lock()
     last_fingerprint: Optional[str] = None
