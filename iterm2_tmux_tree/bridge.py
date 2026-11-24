@@ -567,6 +567,77 @@ class TmuxTreeBridge:
             logger.warning("Failed to consolidate stray tabs into %s: %s", host_window_id, exc)
             return 0
 
+    async def _resolve_session_active_window(
+        self,
+        session_id: Optional[str],
+        *,
+        tmux_conn: Optional[Any] = None,
+    ) -> Optional[str]:
+        """Return the active (or first) tmux window ID of `session_id`."""
+        if not session_id:
+            return None
+        raw = await self._run_tmux_cmd(
+            ["list-windows", "-t", session_id, "-F", f"#{{window_id}}{SEP}#{{window_active}}"],
+            tmux_conn=tmux_conn,
+        )
+        if not raw:
+            return None
+        first_win: Optional[str] = None
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split(SEP, 1)
+            wid = normalize_window_id(parts[0])
+            if not wid:
+                continue
+            if first_win is None:
+                first_win = wid
+            if len(parts) > 1 and parts[1].strip() == "1":
+                return wid
+        return first_win
+
+    async def _hide_other_visible_windows(
+        self,
+        tmux_conn: Any,
+        conn_id: Optional[str],
+        *,
+        keep_window_id: Optional[str],
+    ) -> int:
+        """Auto-hide every visible tmux window on `conn_id` except `keep_window_id`.
+
+        Only hides sibling windows after confirming `keep_window_id` is already open
+        as a visible tab on `conn_id`, ensuring the host iTerm2 window never drops
+        to zero tabs.
+        """
+        keep_win = normalize_window_id(keep_window_id)
+        if not conn_id or not keep_win or tmux_conn is None:
+            return 0
+
+        app = await self._get_app()
+        state = await self._scan_iterm_state(app)
+        if (conn_id, keep_win) not in state.visible_tabs:
+            return 0
+
+        others = sorted(
+            w_id
+            for (c_id, w_id) in state.visible_tabs
+            if c_id == conn_id and w_id != keep_win
+        )
+        hidden = 0
+        for other_win in others:
+            try:
+                await self._set_window_visible(tmux_conn, other_win, False)
+                hidden += 1
+                logger.info(
+                    "Auto-hid inactive tmux window %s on conn=%s (active=%s)",
+                    other_win,
+                    conn_id,
+                    keep_win,
+                )
+            except Exception as exc:
+                logger.warning("Failed to auto-hide tmux window %s: %s", other_win, exc)
+        return hidden
+
     async def activate_target(
         self,
         *,
@@ -615,6 +686,8 @@ class TmuxTreeBridge:
 
         tmux_conns = await self._get_tmux_connections()
         if not tmux_conns:
+            if norm_sess and norm_win is None:
+                norm_win = await self._resolve_session_active_window(norm_sess, tmux_conn=None)
             return await self._bootstrap_local_attach(
                 norm_sess, norm_win, norm_pane, host_window=host_window
             )
@@ -643,6 +716,8 @@ class TmuxTreeBridge:
             return {"ok": False, "error": "No active tmux -CC connection available."}
 
         conn_id = getattr(target_conn, "connection_id", None)
+        if norm_sess and norm_win is None:
+            norm_win = await self._resolve_session_active_window(norm_sess, tmux_conn=target_conn)
 
         # Mode 2: Different session on the same tmux server -> pin to host window & switch-client.
         if norm_sess and attached_sess_for_conn and norm_sess != attached_sess_for_conn:
@@ -693,6 +768,7 @@ class TmuxTreeBridge:
                     conn_id, norm_win, norm_pane, timeout=0.5, interval=0.05
                 )
             await self._focus_and_ack(target_conn, conn_id, tab, session, norm_win, norm_pane)
+            await self._hide_other_visible_windows(target_conn, conn_id, keep_window_id=norm_win)
             return {"ok": True, "mode": "switch-client"}
 
         # Mode 1: Already attached to the target session.
@@ -731,6 +807,7 @@ class TmuxTreeBridge:
                 )
 
         await self._focus_and_ack(target_conn, conn_id, tab, session, norm_win, norm_pane)
+        await self._hide_other_visible_windows(target_conn, conn_id, keep_window_id=norm_win)
         return {"ok": True, "mode": "direct"}
 
     async def _focus_and_ack(
@@ -826,6 +903,7 @@ class TmuxTreeBridge:
                 await self._focus_and_ack(
                     conn, conn_id, found_tab, found_sess, window_id, pane_id
                 )
+                await self._hide_other_visible_windows(conn, conn_id, keep_window_id=window_id)
                 return {"ok": True, "mode": "bootstrap-local"}
             await asyncio.sleep(0.1)
 
@@ -868,16 +946,38 @@ class TmuxTreeBridge:
             app = await self._get_app()
             host_win = self._current_window(app)
             host_window_id = getattr(host_win, "window_id", None)
-            cmd = f"new-window -t {norm_sess}"
+            conn_id = getattr(conn, "connection_id", None)
+            _srv, attached_sess, _client = await self._query_connection_identity(conn)
+            is_attached_session = attached_sess == norm_sess
+            cmd = f"new-window -t {norm_sess} -P -F '#{{window_id}}'"
+            if not is_attached_session:
+                cmd = f"new-window -d -t {norm_sess} -P -F '#{{window_id}}'"
             if name and name.strip():
                 cmd += f" -n {quote_tmux_arg(name.strip())}"
-            await conn.async_send_command(cmd)
-            if host_window_id:
-                await asyncio.sleep(0.2)
-                await self._consolidate_tabs_into_host_window(
-                    host_window_id, getattr(conn, "connection_id", None)
-                )
-            return {"ok": True}
+            raw_out = await conn.async_send_command(cmd)
+            new_win_id = (
+                normalize_window_id(raw_out.strip().splitlines()[0])
+                if raw_out and raw_out.strip()
+                else None
+            )
+            if is_attached_session and host_window_id:
+                if new_win_id:
+                    found_tab, found_sess = await self._wait_for_target(
+                        conn_id, new_win_id, None, timeout=1.5, interval=0.05
+                    )
+                    moved = await self._consolidate_tabs_into_host_window(
+                        host_window_id, conn_id, target_window_id=new_win_id
+                    )
+                    if moved > 0:
+                        found_tab, found_sess = await self._wait_for_target(
+                            conn_id, new_win_id, None, timeout=0.5, interval=0.05
+                        )
+                    await self._focus_and_ack(conn, conn_id, found_tab, found_sess, new_win_id, None)
+                    await self._hide_other_visible_windows(conn, conn_id, keep_window_id=new_win_id)
+                else:
+                    await asyncio.sleep(0.2)
+                    await self._consolidate_tabs_into_host_window(host_window_id, conn_id)
+            return {"ok": True, "window_id": new_win_id}
 
         args = ["new-window", "-t", norm_sess]
         if name and name.strip():

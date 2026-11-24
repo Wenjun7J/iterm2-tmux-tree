@@ -1082,6 +1082,7 @@
 
           if (!sessCollapsed) {
             const winList = sess.windows || [];
+            const visibleWinCount = winList.filter((w) => w.iterm_visible).length;
             for (let wIdx = 0; wIdx < winList.length; wIdx++) {
               const win = winList[wIdx];
               const isLastWin = wIdx === winList.length - 1;
@@ -1197,8 +1198,8 @@
 
                 const winBadges = document.createElement("span");
                 winBadges.className = "badges";
-                if (sess.iterm_attached && !win.iterm_visible) {
-                  winBadges.appendChild(makeBadge("hid", "hidden-tag", "Hidden from tab bar"));
+                if (sess.iterm_attached && visibleWinCount > 1 && win.iterm_visible && !winFocused) {
+                  winBadges.appendChild(makeBadge("tab", "hidden-tag", "Also open in tab bar"));
                 }
                 if (win.attention_count > 0) {
                   winBadges.appendChild(makeBadge("ATTN", "attn", "Needs attention"));

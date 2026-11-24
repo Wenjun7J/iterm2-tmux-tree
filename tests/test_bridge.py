@@ -104,6 +104,7 @@ class FakeTmuxConnection:
         self.commands: List[str] = []
         self.visibility_calls: List[tuple[str, bool]] = []
         self.on_command = None
+        self.on_visibility = None
 
     async def async_send_command(self, command: str) -> str:
         self.commands.append(command)
@@ -114,13 +115,15 @@ class FakeTmuxConnection:
         if command.startswith("list-panes -a"):
             return self.panes_output
         if command.startswith("list-windows -t $1"):
-            return "@3\n@4\n@5\n"
+            return f"@3{SEP}1\n@4{SEP}0\n@5{SEP}0\n" if SEP in command else "@3\n@4\n@5\n"
         if command.startswith("list-windows -t $0"):
-            return "@1\n@2\n"
+            return f"@1{SEP}1\n@2{SEP}0\n" if SEP in command else "@1\n@2\n"
         return ""
 
     async def async_set_tmux_window_visible(self, window_id: str, visible: bool) -> None:
         self.visibility_calls.append((window_id, visible))
+        if self.on_visibility is not None:
+            self.on_visibility(window_id, visible)
 
 
 class FakeIterm2Module:
@@ -210,6 +213,8 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(s2.activated_calls), 1)
         self.assertIn("select-window -t @2", conn.commands)
         self.assertIn("select-pane -t %2", conn.commands)
+        # Sibling window @1 is auto-hidden once @2 is active.
+        self.assertEqual(conn.visibility_calls, [("@1", False)])
 
     async def test_switch_client_in_place_for_other_session(self) -> None:
         s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
@@ -391,6 +396,47 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         by_conn = {s.connection_id: s for s in snap.sessions}
         self.assertTrue(by_conn["local"].windows[0].iterm_visible)
         self.assertFalse(by_conn["ssh-remote"].windows[0].iterm_visible)
+
+    async def test_direct_switch_reveals_target_before_hiding_previous_and_never_touches_other_conn(
+        self,
+    ) -> None:
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], s1)
+        host_win = FakeWindow([t1], current_tab=t1, window_id="pty-HOST-WIN")
+
+        s9 = FakeSession("iterm-ssh-9", {"tmuxWindowPane": 9, "bellCount": 0})
+        t9 = FakeTab("tab-ssh-9", "ssh-remote", "@9", [s9], s9)
+        ssh_win = FakeWindow([t9], current_tab=t9, window_id="pty-SSH-WIN")
+
+        s2 = FakeSession("iterm-2", {"tmuxWindowPane": 2, "bellCount": 0})
+        t2 = FakeTab("tab-2", "local", "@2", [s2], s2)
+
+        app = FakeApp([host_win, ssh_win])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+
+        def _on_vis(win_id: str, visible: bool) -> None:
+            if win_id == "@2" and visible and t2 not in host_win.tabs:
+                host_win.tabs.append(t2)
+            elif win_id == "@1" and not visible and t1 in host_win.tabs:
+                host_win.tabs.remove(t1)
+
+        conn.on_visibility = _on_vis
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        res = await bridge.activate_target(
+            connection_id="local", session_id="$0", window_id="@2", pane_id="%2"
+        )
+        self.assertTrue(res["ok"])
+        # Must reveal @2 FIRST, then hide @1 (and never touch ssh-remote @9).
+        self.assertEqual(conn.visibility_calls, [("@2", True), ("@1", False)])
+        self.assertEqual([t.tab_id for t in host_win.tabs], ["tab-2"])
+        self.assertEqual([t.tab_id for t in ssh_win.tabs], ["tab-ssh-9"])
+
+        # Zero-tab safety guard: if target @99 fails to materialize, @2 must NOT be hidden.
+        conn.visibility_calls.clear()
+        hidden = await bridge._hide_other_visible_windows(conn, "local", keep_window_id="@99")
+        self.assertEqual(hidden, 0)
+        self.assertEqual(conn.visibility_calls, [])
 
 
 if __name__ == "__main__":
