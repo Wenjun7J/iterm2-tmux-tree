@@ -613,7 +613,7 @@
       </div>
     </div>
 
-    <div id="treeContainer" class="tree-scroll" tabindex="0"></div>
+    <div id="treeContainer" class="tree-scroll"></div>
 
     <div id="footer" class="footer">
       <span id="statusText" class="footer-left">Connecting...</span>
@@ -630,8 +630,9 @@
       let searchQuery = "";
       let editingTarget = null;
       let errorToast = "";
-      let localCursorKey = null;
-      let webviewHasKeyFocus = false;
+      let isPointerDown = false;
+      let pointerDownTs = 0;
+      let pendingSnapshotRender = false;
       let lastVisibleItems = []; // [{ key, kind, parentKey, expandable, expanded, target, shortcut }]
       let sse = null;
       let fallbackTimer = null;
@@ -846,6 +847,7 @@
       }
 
       function render() {
+        pendingSnapshotRender = false;
         const container = document.getElementById("treeContainer");
         const searchInput = document.getElementById("searchInput");
         const filterWork = document.getElementById("filterWork");
@@ -860,7 +862,7 @@
         const filterMode = effectiveFilter();
         const query = effectiveQuery();
         const collapsedSet = effectiveCollapsedSet();
-        const showShortcuts = nav.active || webviewHasKeyFocus;
+        const showShortcuts = Boolean(nav.active);
 
         if (nav.active) {
           searchInput.value = nav.filter_query || "";
@@ -939,7 +941,7 @@
         }
 
         const forceExpand = Boolean(query.trim()) || filterMode !== "all";
-        const activeCursorKey = nav.active ? nav.cursor_key : (webviewHasKeyFocus ? localCursorKey : null);
+        const activeCursorKey = nav.active ? nav.cursor_key : null;
         let shortcutCounter = 0;
 
         function nextShortcutFor(rowKey) {
@@ -1351,6 +1353,10 @@
         }
       }
 
+      function isPointerHeld() {
+        return isPointerDown && Date.now() - pointerDownTs < 1500;
+      }
+
       function applySnapshot(nextSnap) {
         if (nextSnap && nextSnap.version) {
           if (initialVersion === null) {
@@ -1361,7 +1367,12 @@
           }
         }
         snapshot = nextSnap;
-        if (!editingTarget) render();
+        if (editingTarget || isPointerHeld()) {
+          pendingSnapshotRender = true;
+          return;
+        }
+        pendingSnapshotRender = false;
+        render();
       }
 
       async function fetchTreeOnce() {
@@ -1414,90 +1425,42 @@
         render();
       }
 
-      // Direct keyboard `choose-tree` navigation when the WebView itself has focus.
-      const treeContainer = document.getElementById("treeContainer");
-      treeContainer.addEventListener("focus", () => {
-        webviewHasKeyFocus = true;
-        if (!localCursorKey && lastVisibleItems.length > 0) {
-          localCursorKey = lastVisibleItems[0].key;
-        }
-        render();
-      });
-      treeContainer.addEventListener("blur", () => {
-        webviewHasKeyFocus = false;
-        render();
-      });
-      treeContainer.addEventListener("keydown", (e) => {
+      // Defer SSE re-renders while a pointer press is active so DOM nodes are never detached mid-click.
+      function onPointerPress() {
+        isPointerDown = true;
+        pointerDownTs = Date.now();
+      }
+
+      function onPointerRelease() {
+        if (!isPointerDown && !pendingSnapshotRender) return;
+        isPointerDown = false;
+        pointerDownTs = 0;
+        setTimeout(() => {
+          if (pendingSnapshotRender && !editingTarget && !isPointerHeld()) {
+            pendingSnapshotRender = false;
+            render();
+          }
+        }, 0);
+      }
+
+      document.addEventListener("pointerdown", onPointerPress, true);
+      document.addEventListener("mousedown", onPointerPress, true);
+      window.addEventListener("pointerup", onPointerRelease, true);
+      window.addEventListener("pointercancel", onPointerRelease, true);
+      window.addEventListener("mouseup", onPointerRelease, true);
+      window.addEventListener("blur", onPointerRelease);
+
+      document.addEventListener("keydown", (e) => {
         if (editingTarget) return;
-        const items = lastVisibleItems;
-        if (e.key === "/") {
+        const tag = e.target && e.target.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") return;
+        const nav = getNav();
+        if (!nav.active && e.key === "/") {
           e.preventDefault();
           document.getElementById("searchInput").focus();
-          return;
-        }
-        if (e.key === "s") {
+        } else if (nav.active && (e.key === "Escape" || e.key === "q")) {
           e.preventDefault();
-          setAllSessionsCollapsed(true);
-          return;
-        }
-        if (e.key === "w") {
-          e.preventDefault();
-          setAllSessionsCollapsed(false);
-          return;
-        }
-        if (e.key === "Escape" || e.key === "q") {
-          e.preventDefault();
-          blurActiveControl();
           sendAction({ action: "nav_cancel" });
-          return;
-        }
-        if (!items.length) return;
-
-        if (e.key >= "0" && e.key <= "9" && !e.metaKey && !e.ctrlKey) {
-          const match = items.find((it) => it.shortcut === e.key);
-          if (match) {
-            e.preventDefault();
-            blurActiveControl();
-            sendAction({ action: "activate", ...match.target });
-          }
-          return;
-        }
-
-        let idx = items.findIndex((it) => it.key === localCursorKey);
-        if (idx < 0) idx = 0;
-        const cur = items[idx];
-
-        if (e.key === "j" || e.key === "ArrowDown") {
-          e.preventDefault();
-          localCursorKey = items[(idx + 1) % items.length].key;
-          render();
-        } else if (e.key === "k" || e.key === "ArrowUp") {
-          e.preventDefault();
-          localCursorKey = items[(idx - 1 + items.length) % items.length].key;
-          render();
-        } else if (e.key === "l" || e.key === "ArrowRight") {
-          e.preventDefault();
-          if (cur.expandable && !cur.expanded) {
-            toggleLocalCollapse(cur.key);
-          } else if (cur.expandable && idx + 1 < items.length && items[idx + 1].parentKey === cur.key) {
-            localCursorKey = items[idx + 1].key;
-            render();
-          }
-        } else if (e.key === "h" || e.key === "ArrowLeft") {
-          e.preventDefault();
-          if (cur.expandable && cur.expanded) {
-            toggleLocalCollapse(cur.key);
-          } else if (cur.parentKey) {
-            localCursorKey = cur.parentKey;
-            render();
-          }
-        } else if (e.key === " ") {
-          e.preventDefault();
-          if (cur.expandable) toggleLocalCollapse(cur.key);
-        } else if (e.key === "Enter") {
-          e.preventDefault();
-          blurActiveControl();
-          sendAction({ action: "activate", ...cur.target });
         }
       });
 

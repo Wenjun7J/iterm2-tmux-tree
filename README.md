@@ -23,7 +23,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
     - `Leader + a` → `tmux_tree_next_attention()` (jump immediately to oldest unread attention window)
     - `Leader + A` → `tmux_tree_choose_attention()` (attention-only tree view)
   - Because iTerm2 handles **Leader** synchronously inside its native event loop, fast two-key chords can never leak characters into active terminal or AI agent prompts (`^B:OFF` is therefore the safe default for Python-side `Ctrl+b` capture).
-  - Inside tree navigation (or when the Toolbelt panel is focused): `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
+  - Inside choose-tree navigation: `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
 - **Quick Tree Controls**: Search/filter input, `s`/`w` collapse/expand buttons, `All` / `Work` / `Attn` filter pills, show/hide native tabs (`◉`/`◎`), create new window (`+`), and inline rename (`✎`).
 
 ## Requirements

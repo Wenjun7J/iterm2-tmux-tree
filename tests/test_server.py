@@ -69,6 +69,14 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["source"], "tmux-cc")
         self.assertEqual(data["total_sessions"], 2)
 
+    async def test_index_html_avoids_focus_rerender_click_trap(self) -> None:
+        code, _headers, body = await _raw_http_request(self.server.port, "GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b'id="treeContainer" class="tree-scroll">', body)
+        self.assertNotIn(b"webviewHasKeyFocus", body)
+        self.assertIn(b"pendingSnapshotRender", body)
+        self.assertIn(b"isPointerHeld", body)
+
     async def test_action_post_and_validation(self) -> None:
         payload = json.dumps({"action": "activate", "session_id": "$0"}).encode("utf-8")
         code, _, body = await _raw_http_request(
