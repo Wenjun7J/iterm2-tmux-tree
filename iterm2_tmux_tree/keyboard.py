@@ -98,6 +98,8 @@ class ItermKeyboardController:
         self._prefix_changed = asyncio.Event()
         self._modal_lock = asyncio.Lock()
         self._active_modal_filter: Optional[Any] = None
+        self._ctrl_b_pattern_cache: Optional[Any] = None
+        self._modal_pattern_cache: Optional[Any] = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
     def _spawn_release(self) -> None:
@@ -119,6 +121,8 @@ class ItermKeyboardController:
             self._spawn_release()
 
     def _build_ctrl_b_pattern(self) -> Any:
+        if self._ctrl_b_pattern_cache is not None:
+            return self._ctrl_b_pattern_cache
         it = self._iterm2
         pattern = it.KeystrokePattern()
         pattern.required_modifiers.extend([it.Modifier.CONTROL])
@@ -130,13 +134,17 @@ class ItermKeyboardController:
             pattern.keycodes.extend([ansi_b])
         else:
             pattern.characters.extend(["\x02"])
+        self._ctrl_b_pattern_cache = pattern
         return pattern
 
     def _build_modal_pattern(self) -> Any:
+        if self._modal_pattern_cache is not None:
+            return self._modal_pattern_cache
         it = self._iterm2
         pattern = it.KeystrokePattern()
         pattern.keycodes.extend(list(it.Keycode))
         pattern.forbidden_modifiers.extend([it.Modifier.COMMAND])
+        self._modal_pattern_cache = pattern
         return pattern
 
     async def _ensure_modal_filter(self) -> bool:
@@ -232,7 +240,7 @@ class ItermKeyboardController:
                 logger.warning("Failed to register RPC %s: %s", rpc, exc)
 
     async def _prefix_filter_loop(self) -> None:
-        """Hold a `KeystrokeFilter` for `Ctrl+b` only when experimental `^B:ON` is enabled."""
+        """Hold a `KeystrokeFilter` for `Ctrl+b` whenever `^B:ON` is enabled."""
         it = self._iterm2
         while True:
             self._prefix_changed.clear()
@@ -294,7 +302,7 @@ class ItermKeyboardController:
         if cmd:
             return
 
-        # State 1: Normal -> detect optional experimental `Ctrl+b` prefix when `^B:ON`.
+        # State 1: Normal -> detect `Ctrl+b` prefix when `^B:ON`.
         if not self._nav.prefix_pending and not self._nav.active:
             if self._nav.prefix_enabled and ctrl and not alt and not shift and key.lower() == "b":
                 acquired = await self._ensure_modal_filter()
@@ -310,26 +318,28 @@ class ItermKeyboardController:
             self._nav.cancel_prefix()
 
             # `Ctrl+b Ctrl+b` -> forward literal Ctrl+b (\x02) to the active terminal pane.
-            if ctrl and key.lower() == "b":
+            if ctrl and not shift and not alt and key.lower() == "b":
                 await self._release_modal_filter()
                 await self._broadcast_state()
                 await self._send_literal_ctrl_b()
                 return
 
-            if not ctrl and not alt:
-                if key == "w":
+            # Tolerate `Control` still being held slightly late during rapid `Ctrl+b s/w/a` chords.
+            if not alt:
+                lower = key.lower()
+                if lower == "w" and not shift:
                     await self.open_choose_tree("windows")
                     return
-                if key == "s":
+                if lower == "s" and not shift:
                     await self.open_choose_tree("sessions")
                     return
-                if key == "a":
+                if key == "A" or (lower == "a" and shift):
+                    await self.open_choose_tree("attention")
+                    return
+                if lower == "a" and not shift:
                     await self._bridge.jump_next_attention()
                     await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
                     await self._broadcast_state()
-                    return
-                if key == "A":
-                    await self.open_choose_tree("attention")
                     return
 
             # Escape or any unrecognized key: cancel cleanly WITHOUT injecting characters into PTY.

@@ -150,9 +150,9 @@ def _make_snapshot() -> TreeSnapshot:
 
 
 class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
-    def test_prefix_capture_defaults_to_disabled(self) -> None:
+    def test_prefix_capture_defaults_to_enabled(self) -> None:
         nav = TreeNavController()
-        self.assertFalse(nav.prefix_enabled)
+        self.assertTrue(nav.prefix_enabled)
 
     async def test_modal_filter_acquired_before_broadcast_and_held_through_activate(self) -> None:
         events: List[str] = []
@@ -232,6 +232,51 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(nav.active)
         self.assertEqual(active_sess.sent_texts, [])
         self.assertIn("filter_exit", events)
+
+    async def test_ctrl_b_s_opens_sessions_mode_even_with_held_ctrl(self) -> None:
+        for followup in (
+            _FakeKeystroke("s"),
+            _FakeKeystroke("\x13", modifiers=[_Modifier.CONTROL], characters_ignoring_modifiers="s"),
+        ):
+            events: List[str] = []
+            active_sess = _FakeSession()
+            fake_it = _FakeIterm2(events, active_sess)
+            bridge = _FakeBridge(events)
+            nav = TreeNavController()
+            snap = _make_snapshot()
+
+            async def _get_snap() -> TreeSnapshot:
+                return snap
+
+            async def _broadcast() -> None:
+                events.append(f"broadcast(active={nav.active},mode={nav.mode})")
+
+            ctrl = ItermKeyboardController(
+                connection=object(),
+                iterm2_module=fake_it,
+                bridge=bridge,
+                nav=nav,
+                get_snapshot=_get_snap,
+                broadcast_state=_broadcast,
+            )
+
+            await ctrl._handle_keystroke(
+                _FakeKeystroke(
+                    "\x02",
+                    keycode=_Keycode.ANSI_B,
+                    modifiers=[_Modifier.CONTROL],
+                    characters_ignoring_modifiers="b",
+                )
+            )
+            self.assertEqual(events[0], "filter_enter")
+            self.assertTrue(nav.prefix_pending)
+
+            await ctrl._handle_keystroke(followup)
+            self.assertFalse(nav.prefix_pending)
+            self.assertTrue(nav.active)
+            self.assertEqual(nav.mode, "sessions")
+            self.assertEqual(active_sess.sent_texts, [])
+            self.assertEqual(events[-1], "broadcast(active=True,mode=sessions)")
 
 
 if __name__ == "__main__":

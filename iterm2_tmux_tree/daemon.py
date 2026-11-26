@@ -27,7 +27,7 @@ TOOL_DISPLAY_NAME = "Tmux Tree"
 TOOL_IDENTIFIER = "com.wenjun.iterm2.tmux-tree"
 DEFAULT_PORT = 17987
 POLL_INTERVAL_SECONDS = 1.0
-SNAPSHOT_CACHE_TTL_SECONDS = 1.5
+SNAPSHOT_CACHE_TTL_SECONDS = 3.0
 LOG_MAX_BYTES = 512 * 1024
 LOG_BACKUP_COUNT = 3
 
@@ -120,7 +120,7 @@ async def run_daemon(connection: Any) -> None:
         )
 
     bridge = TmuxTreeBridge(connection, iterm2_module=iterm2)
-    nav = TreeNavController(prefix_enabled=False)
+    nav = TreeNavController(prefix_enabled=True)
     refresh_event = asyncio.Event()
     refresh_lock = asyncio.Lock()
     last_fingerprint: Optional[str] = None
