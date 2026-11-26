@@ -164,6 +164,9 @@ async def run_daemon(connection: Any) -> None:
         last_fingerprint = _snapshot_fingerprint(payload)
         server.update_state(payload, broadcast=True)
 
+    async def refresh_tree_now() -> None:
+        await sync_now(force_broadcast=True)
+
     keyboard = ItermKeyboardController(
         connection=connection,
         iterm2_module=iterm2,
@@ -171,6 +174,7 @@ async def run_daemon(connection: Any) -> None:
         nav=nav,
         get_snapshot=get_cached_snapshot,
         broadcast_state=broadcast_nav_now,
+        refresh_state=refresh_tree_now,
     )
 
     async def handle_action(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -193,11 +197,17 @@ async def run_daemon(connection: Any) -> None:
                     visible=bool(payload.get("visible", True)),
                 )
             elif action == "new_window":
-                result = await bridge.create_window(
-                    connection_id=payload.get("connection_id"),
-                    session_id=str(payload.get("session_id", "")),
-                    name=payload.get("name"),
-                )
+                raw_sess = str(payload.get("session_id") or "").strip()
+                if raw_sess:
+                    result = await bridge.create_window(
+                        connection_id=payload.get("connection_id"),
+                        session_id=raw_sess,
+                        name=payload.get("name"),
+                    )
+                else:
+                    result = await bridge.create_window_in_current_session(
+                        name=payload.get("name"),
+                    )
             elif action == "rename":
                 result = await bridge.rename_target(
                     connection_id=payload.get("connection_id"),

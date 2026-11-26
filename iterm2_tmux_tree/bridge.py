@@ -939,31 +939,76 @@ class TmuxTreeBridge:
         session_id: str,
         name: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Serialize window creation with activations so tab visibility updates never race."""
+        async with self._activate_lock:
+            return await self._create_window_unlocked(
+                connection_id=connection_id,
+                session_id=session_id,
+                name=name,
+            )
+
+    async def _create_window_unlocked(
+        self,
+        *,
+        connection_id: Optional[str],
+        session_id: str,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Create a new tmux window inside the specified session."""
         norm_sess = normalize_session_id(session_id) or session_id
-        conn = await self._find_connection(connection_id)
+        win_target = norm_sess if norm_sess.endswith(":") else f"{norm_sess}:"
+
+        conn: Optional[Any] = None
+        attached_sess: Optional[str] = None
+        if connection_id is None:
+            for candidate in await self._get_tmux_connections():
+                _srv, cand_sess, _client = await self._query_connection_identity(candidate)
+                if cand_sess == norm_sess:
+                    conn = candidate
+                    attached_sess = cand_sess
+                    break
+        if conn is None:
+            conn = await self._find_connection(connection_id)
+            if conn is not None:
+                _srv, attached_sess, _client = await self._query_connection_identity(conn)
+
         if conn is not None:
             app = await self._get_app()
             host_win = self._current_window(app)
+            if host_win is None:
+                wins = self._iter_windows(app)
+                host_win = wins[0] if wins else None
             host_window_id = getattr(host_win, "window_id", None)
             conn_id = getattr(conn, "connection_id", None)
-            _srv, attached_sess, _client = await self._query_connection_identity(conn)
             is_attached_session = attached_sess == norm_sess
-            cmd = f"new-window -t {norm_sess} -P -F '#{{window_id}}'"
+            cmd = f"new-window -t {win_target} -P -F '#{{window_id}}'"
             if not is_attached_session:
-                cmd = f"new-window -d -t {norm_sess} -P -F '#{{window_id}}'"
+                cmd = f"new-window -d -t {win_target} -P -F '#{{window_id}}'"
             if name and name.strip():
                 cmd += f" -n {quote_tmux_arg(name.strip())}"
+            logger.info(
+                "Creating new tmux window in session=%s (conn=%s, host_window=%s, attached=%s)",
+                norm_sess,
+                conn_id,
+                host_window_id,
+                is_attached_session,
+            )
             raw_out = await conn.async_send_command(cmd)
             new_win_id = (
                 normalize_window_id(raw_out.strip().splitlines()[0])
                 if raw_out and raw_out.strip()
                 else None
             )
+            logger.info("Created tmux window %s in session=%s", new_win_id, norm_sess)
             if is_attached_session and host_window_id:
                 if new_win_id:
                     found_tab, found_sess = await self._wait_for_target(
-                        conn_id, new_win_id, None, timeout=1.5, interval=0.05
+                        conn_id,
+                        new_win_id,
+                        None,
+                        timeout=1.5,
+                        interval=0.05,
+                        reveal_conn=conn,
                     )
                     moved = await self._consolidate_tabs_into_host_window(
                         host_window_id, conn_id, target_window_id=new_win_id
@@ -979,13 +1024,86 @@ class TmuxTreeBridge:
                     await self._consolidate_tabs_into_host_window(host_window_id, conn_id)
             return {"ok": True, "window_id": new_win_id}
 
-        args = ["new-window", "-t", norm_sess]
+        args = ["new-window", "-t", win_target]
         if name and name.strip():
             args.extend(["-n", name.strip()])
         res = await self._local_run_fn(args)
         if res is None:
             return {"ok": False, "error": "Failed to create tmux window."}
         return {"ok": True}
+
+    async def create_window_in_current_session(
+        self,
+        *,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create and focus a new tmux window in the currently active session (`Ctrl+b c`)."""
+        app = await self._get_app()
+        host_win = self._current_window(app)
+        if host_win is None:
+            wins = self._iter_windows(app)
+            host_win = wins[0] if wins else None
+
+        tmux_conns = await self._get_tmux_connections()
+        if tmux_conns:
+            preferred_conn_id: Optional[str] = None
+            if host_win is not None:
+                cur_tab = getattr(host_win, "current_tab", None)
+                preferred_conn_id = getattr(cur_tab, "tmux_connection_id", None) or None
+                if not preferred_conn_id:
+                    for tab in getattr(host_win, "tabs", []) or []:
+                        cid = getattr(tab, "tmux_connection_id", None) or None
+                        if cid:
+                            preferred_conn_id = cid
+                            break
+
+            target_conn = None
+            if preferred_conn_id:
+                target_conn = next(
+                    (c for c in tmux_conns if getattr(c, "connection_id", None) == preferred_conn_id),
+                    None,
+                )
+            if target_conn is None:
+                target_conn = tmux_conns[0]
+
+            conn_id = getattr(target_conn, "connection_id", None)
+            _srv, attached_sess, _client = await self._query_connection_identity(target_conn)
+            if not attached_sess and self._last_snapshot is not None:
+                for sess in self._last_snapshot.sessions:
+                    if sess.connection_id == conn_id and (sess.iterm_attached or sess.attached):
+                        attached_sess = sess.session_id
+                        break
+            if not attached_sess:
+                return {"ok": False, "error": "Could not determine the active tmux session."}
+            return await self.create_window(
+                connection_id=conn_id,
+                session_id=attached_sess,
+                name=name,
+            )
+
+        snapshot = self._last_snapshot or await self.collect_snapshot()
+        if not snapshot.sessions:
+            return {"ok": False, "error": "No active tmux session found."}
+        target_sess_node = next(
+            (s for s in snapshot.sessions if s.attached), snapshot.sessions[0]
+        )
+        sess_id = target_sess_node.session_id
+        win_target = sess_id if sess_id.endswith(":") else f"{sess_id}:"
+        args = ["new-window", "-t", win_target, "-P", "-F", "#{window_id}"]
+        if name and name.strip():
+            args.extend(["-n", name.strip()])
+        raw_out = await self._local_run_fn(args)
+        if raw_out is None:
+            return {"ok": False, "error": "Failed to create tmux window."}
+        new_win_id = (
+            normalize_window_id(raw_out.strip().splitlines()[0])
+            if raw_out.strip()
+            else None
+        )
+        async with self._activate_lock:
+            return await self._bootstrap_local_attach(
+                sess_id, new_win_id, None, host_window=host_win
+            )
 
     async def rename_target(
         self,

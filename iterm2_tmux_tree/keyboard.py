@@ -88,6 +88,7 @@ class ItermKeyboardController:
         nav: TreeNavController,
         get_snapshot: Callable[[], Awaitable[TreeSnapshot]],
         broadcast_state: Callable[[], Awaitable[None]],
+        refresh_state: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         self._connection = connection
         self._iterm2 = iterm2_module
@@ -95,6 +96,7 @@ class ItermKeyboardController:
         self._nav = nav
         self._get_snapshot = get_snapshot
         self._broadcast_state = broadcast_state
+        self._refresh_state = refresh_state or broadcast_state
         self._prefix_changed = asyncio.Event()
         self._modal_lock = asyncio.Lock()
         self._active_modal_filter: Optional[Any] = None
@@ -226,13 +228,22 @@ class ItermKeyboardController:
             self._nav.close_nav()
             await self._release_modal_filter()
             await self._bridge.jump_next_attention()
-            await self._broadcast_state()
+            await self._refresh_state()
+
+        @it.RPC
+        async def tmux_tree_new_window() -> None:
+            logger.info("RPC invoked: tmux_tree_new_window()")
+            self._nav.close_nav()
+            await self._release_modal_filter()
+            await self._bridge.create_window_in_current_session()
+            await self._refresh_state()
 
         for rpc in (
             tmux_tree_choose_windows,
             tmux_tree_choose_sessions,
             tmux_tree_choose_attention,
             tmux_tree_next_attention,
+            tmux_tree_new_window,
         ):
             try:
                 await rpc.async_register(self._connection)
@@ -324,6 +335,17 @@ class ItermKeyboardController:
                 await self._send_literal_ctrl_b()
                 return
 
+            # `Ctrl+b c` -> create & focus a new tmux window in the active session.
+            # Require `not ctrl` so `Ctrl+b Ctrl+c` continues to cancel prefix safely.
+            if not ctrl and not shift and not alt and key == "c":
+                logger.info("Ctrl+b c: creating new window in current session")
+                try:
+                    await self._bridge.create_window_in_current_session()
+                finally:
+                    await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
+                    await self._refresh_state()
+                return
+
             # Tolerate `Control` still being held slightly late during rapid `Ctrl+b s/w/a` chords.
             if not alt:
                 lower = key.lower()
@@ -337,9 +359,11 @@ class ItermKeyboardController:
                     await self.open_choose_tree("attention")
                     return
                 if lower == "a" and not shift:
-                    await self._bridge.jump_next_attention()
-                    await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
-                    await self._broadcast_state()
+                    try:
+                        await self._bridge.jump_next_attention()
+                    finally:
+                        await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
+                        await self._refresh_state()
                     return
 
             # Escape or any unrecognized key: cancel cleanly WITHOUT injecting characters into PTY.
@@ -358,7 +382,7 @@ class ItermKeyboardController:
                     await self._bridge.activate_target(**outcome.target)
                 finally:
                     await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
-                    await self._broadcast_state()
+                    await self._refresh_state()
             elif outcome.kind == "cancel":
                 logger.info("choose-tree cancelled via key=%r", key)
                 await self._release_modal_filter()

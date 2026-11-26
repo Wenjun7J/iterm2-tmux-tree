@@ -109,7 +109,9 @@ class FakeTmuxConnection:
     async def async_send_command(self, command: str) -> str:
         self.commands.append(command)
         if self.on_command is not None:
-            self.on_command(command)
+            ret = self.on_command(command)
+            if isinstance(ret, str):
+                return ret
         if command.startswith("display-message -p "):
             return SEP.join((self.server_pid, self.socket_path, self.attached_session, self.client_name))
         if command.startswith("list-panes -a"):
@@ -437,6 +439,59 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         hidden = await bridge._hide_other_visible_windows(conn, "local", keep_window_id="@99")
         self.assertEqual(hidden, 0)
         self.assertEqual(conn.visibility_calls, [])
+
+    async def test_create_window_in_current_session_targets_focused_connection_and_hides_previous(
+        self,
+    ) -> None:
+        local_sess = FakeSession("iterm-local-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        local_tab = FakeTab("tab-local-1", "local", "@1", [local_sess], local_sess)
+        local_win = FakeWindow([local_tab], current_tab=local_tab, window_id="pty-LOCAL-WIN")
+
+        ssh_old_sess = FakeSession("iterm-ssh-9", {"tmuxWindowPane": 9, "bellCount": 0})
+        ssh_old_tab = FakeTab("tab-ssh-9", "ssh-remote", "@9", [ssh_old_sess], ssh_old_sess)
+        ssh_win = FakeWindow([ssh_old_tab], current_tab=ssh_old_tab, window_id="pty-SSH-WIN")
+
+        ssh_new_sess = FakeSession("iterm-ssh-10", {"tmuxWindowPane": 10, "bellCount": 0})
+        ssh_new_tab = FakeTab("tab-ssh-10", "ssh-remote", "@10", [ssh_new_sess], ssh_new_sess)
+
+        # Focused window is ssh_win (on ssh-remote, attached to $1).
+        app = FakeApp([ssh_win, local_win])
+        local_conn = FakeTmuxConnection(
+            "local", attached_session="$0", panes_output=_sample_panes_output()
+        )
+        ssh_conn = FakeTmuxConnection(
+            "ssh-remote",
+            attached_session="$1",
+            panes_output=_sample_panes_output(),
+            server_pid="222",
+            socket_path="/tmp/tmux-ssh",
+        )
+
+        def _on_ssh_cmd(cmd: str) -> Optional[str]:
+            if cmd.startswith("new-window "):
+                ssh_win.tabs.append(ssh_new_tab)
+                ssh_win.current_tab = ssh_new_tab
+                return "@10\n"
+            return None
+
+        def _on_ssh_vis(win_id: str, visible: bool) -> None:
+            if win_id == "@9" and not visible and ssh_old_tab in ssh_win.tabs:
+                ssh_win.tabs.remove(ssh_old_tab)
+
+        ssh_conn.on_command = _on_ssh_cmd
+        ssh_conn.on_visibility = _on_ssh_vis
+
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [local_conn, ssh_conn]))
+        res = await bridge.create_window_in_current_session()
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["window_id"], "@10")
+        self.assertIn("new-window -t $1: -P -F '#{window_id}'", ssh_conn.commands)
+        self.assertEqual(local_conn.commands, [])
+        self.assertEqual(len(ssh_new_sess.activated_calls), 1)
+        self.assertEqual(ssh_conn.visibility_calls, [("@9", False)])
+        self.assertEqual([t.tab_id for t in ssh_win.tabs], ["tab-ssh-10"])
+        self.assertEqual([t.tab_id for t in local_win.tabs], ["tab-local-1"])
 
 
 if __name__ == "__main__":

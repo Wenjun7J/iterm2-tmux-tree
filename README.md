@@ -21,10 +21,11 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
   - Works **out-of-the-box (`^B:ON`)** with synchronous modal `KeystrokeFilter` acquisition and zero stray character replay:
     - `Ctrl+b w` — open `choose-tree` expanded windows view with `(0)`–`(9)` quick-jump indices
     - `Ctrl+b s` — open `choose-tree` collapsed sessions view
+    - `Ctrl+b c` — create and focus a new tmux window in the active session (auto-hiding the previous tab)
     - `Ctrl+b a` — jump immediately to the oldest unread `ATTN` window
     - `Ctrl+b A` — open `choose-tree` filtered to `ATTN` sessions/windows only
     - `Ctrl+b Ctrl+b` — forward a literal `Ctrl+b` (`\x02`) to the active terminal pane
-  - Click `^B:ON` in the Toolbelt footer to toggle `Ctrl+b` capture at any time, or optionally bind the registered `@iterm2.RPC` Script Functions (`tmux_tree_choose_windows()`, `tmux_tree_choose_sessions()`, `tmux_tree_next_attention()`, `tmux_tree_choose_attention()`) in **Settings → Keys → Key Bindings**.
+  - Click `^B:ON` in the Toolbelt footer to toggle `Ctrl+b` capture at any time, or optionally bind the registered `@iterm2.RPC` Script Functions (`tmux_tree_choose_windows()`, `tmux_tree_choose_sessions()`, `tmux_tree_new_window()`, `tmux_tree_next_attention()`, `tmux_tree_choose_attention()`) in **Settings → Keys → Key Bindings**.
   - Inside choose-tree navigation: `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
 - **Quick Tree Controls**: Search/filter input, `s`/`w` collapse/expand buttons, `All` / `Work` / `Attn` filter pills, show/hide native tabs (`◉`/`◎`), create new window (`+`), and inline rename (`✎`).
 
@@ -123,12 +124,13 @@ iterm2_tmux_tree/
 
 ### Keyboard Shortcuts (`Ctrl+b` Built-In & Optional Custom RPC Bindings)
 
-`Ctrl+b w`, `Ctrl+b s`, `Ctrl+b a`, and `Ctrl+b A` are enabled out-of-the-box (`^B:ON` in the Toolbelt footer). When `Ctrl+b` is pressed, the daemon synchronously acquires a modal `KeystrokeFilter` before updating UI state, holds it through window activation, and cancels cleanly without injecting characters on unrecognized follow-up keys (`Ctrl+b Ctrl+b` forwards a single literal `Ctrl+b` to the terminal).
+`Ctrl+b w`, `Ctrl+b s`, `Ctrl+b c`, `Ctrl+b a`, and `Ctrl+b A` are enabled out-of-the-box (`^B:ON` in the Toolbelt footer). When `Ctrl+b` is pressed, the daemon synchronously acquires a modal `KeystrokeFilter` before updating UI state, holds it through window activation, and cancels cleanly without injecting characters on unrecognized follow-up keys (`Ctrl+b Ctrl+b` forwards a single literal `Ctrl+b` to the terminal).
 
 If you prefer custom iTerm2 Key Bindings (**Settings → Keys → Key Bindings** → **Invoke Script Function**), you can click `^B:ON` in the footer to turn off built-in `Ctrl+b` capture and bind any shortcut to these registered `@iterm2.RPC` functions:
 
 - `tmux_tree_choose_windows()`
 - `tmux_tree_choose_sessions()`
+- `tmux_tree_new_window()`
 - `tmux_tree_next_attention()`
 - `tmux_tree_choose_attention()`
 

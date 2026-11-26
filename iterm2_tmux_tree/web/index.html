@@ -617,7 +617,7 @@
 
     <div id="footer" class="footer">
       <span id="statusText" class="footer-left">Connecting...</span>
-      <button id="prefixToggleBtn" class="prefix-toggle on" title="Toggle Ctrl+b w/s/a/A shortcut capture (Ctrl+b Ctrl+b sends literal Ctrl+b)">^B:ON</button>
+      <button id="prefixToggleBtn" class="prefix-toggle on" title="Toggle Ctrl+b w/s/c/a/A shortcut capture (Ctrl+b Ctrl+b sends literal Ctrl+b)">^B:ON</button>
     </div>
   </div>
 
@@ -905,7 +905,7 @@
             ? `FILTER: /${nav.filter_query}  (Enter lock · Esc clear)`
             : "0-9 jump · j/k move · h/l fold · / filter · Enter go · Esc";
         } else if (nav.prefix_pending) {
-          statusText.textContent = "^B -> w windows · s sessions · a next · A attn · ^B literal";
+          statusText.textContent = "^B -> w win · s sess · c new · a next · A attn · ^B";
         } else {
           const srcLabel =
             snapshot.source === "tmux-cc"

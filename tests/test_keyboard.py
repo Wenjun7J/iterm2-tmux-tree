@@ -110,6 +110,10 @@ class _FakeBridge:
         self.events.append("jump_next_attention")
         return {"ok": True}
 
+    async def create_window_in_current_session(self, *, name: str | None = None) -> Dict[str, Any]:
+        self.events.append("create_window_in_current_session")
+        return {"ok": True, "window_id": "@99"}
+
 
 def _make_snapshot() -> TreeSnapshot:
     return TreeSnapshot(
@@ -277,6 +281,79 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(nav.mode, "sessions")
             self.assertEqual(active_sess.sent_texts, [])
             self.assertEqual(events[-1], "broadcast(active=True,mode=sessions)")
+
+    async def test_ctrl_b_c_creates_window_while_ctrl_b_ctrl_c_cancels(self) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        bridge = _FakeBridge(events)
+        nav = TreeNavController()
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append("broadcast")
+
+        async def _refresh() -> None:
+            events.append("refresh")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_refresh,
+        )
+
+        # `Ctrl+b` then `c`: acquires modal filter first, creates window while held, then releases & refreshes.
+        await ctrl._handle_keystroke(
+            _FakeKeystroke(
+                "\x02",
+                keycode=_Keycode.ANSI_B,
+                modifiers=[_Modifier.CONTROL],
+                characters_ignoring_modifiers="b",
+            )
+        )
+        await ctrl._handle_keystroke(_FakeKeystroke("c"))
+        self.assertEqual(
+            events,
+            [
+                "filter_enter",
+                "broadcast",
+                "create_window_in_current_session",
+                "filter_exit",
+                "refresh",
+            ],
+        )
+        self.assertFalse(nav.prefix_pending)
+        self.assertFalse(nav.active)
+        self.assertEqual(active_sess.sent_texts, [])
+
+        # `Ctrl+b` then `Ctrl+c`: must cancel cleanly WITHOUT creating a window or sending SIGINT.
+        events.clear()
+        await ctrl._handle_keystroke(
+            _FakeKeystroke(
+                "\x02",
+                keycode=_Keycode.ANSI_B,
+                modifiers=[_Modifier.CONTROL],
+                characters_ignoring_modifiers="b",
+            )
+        )
+        await ctrl._handle_keystroke(
+            _FakeKeystroke(
+                "\x03",
+                modifiers=[_Modifier.CONTROL],
+                characters_ignoring_modifiers="c",
+            )
+        )
+        self.assertNotIn("create_window_in_current_session", events)
+        self.assertIn("filter_exit", events)
+        self.assertFalse(nav.prefix_pending)
+        self.assertEqual(active_sess.sent_texts, [])
 
 
 if __name__ == "__main__":
