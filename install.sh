@@ -20,6 +20,9 @@ if [[ ! -f "${ENTRYPOINT}" ]]; then
   exit 1
 fi
 
+echo "Configuring agy working-state titles for existing profiles..."
+python3 "${SCRIPT_DIR}/iterm2_tmux_tree/agy_title.py" --install
+
 chmod +x "${ENTRYPOINT}"
 
 echo "Configuring recommended iTerm2 tmux -CC defaults..."

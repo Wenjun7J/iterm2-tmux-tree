@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+python3 "${SCRIPT_DIR}/iterm2_tmux_tree/agy_title.py" --uninstall
+
 TARGET_LINK="${HOME}/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py"
 
 if [[ -L "${TARGET_LINK}" || -e "${TARGET_LINK}" ]]; then

@@ -1,0 +1,152 @@
+"""agy titles must drive real sidebar badges and preserve unrelated settings."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from iterm2_tmux_tree import agy_title
+from iterm2_tmux_tree.parser import LIST_PANES_FIELDS, SEP, build_tree_snapshot
+
+
+class TestAgyTitle(unittest.TestCase):
+    def test_live_states_roll_up_to_window_and_session_badges(self):
+        for state, approval, expected, count in (
+            ("working", False, "working", 1),
+            ("tool_use", False, "working", 1),
+            ("thinking", False, "working", 1),
+            ("tool_use", True, "attention", 0),
+            ("idle", False, "idle", 0),
+            ("reviewing", False, "idle", 0),
+            ("authenticating", False, "idle", 0),
+            ("initializing", False, "idle", 0),
+            ("error", False, "idle", 0),
+            ("unknown", False, "idle", 0),
+            (None, False, "idle", 0),
+        ):
+            with self.subTest(state=state, approval=approval):
+                title = agy_title.format_title({
+                    "agent_state": state, "tool_confirmation_pending": approval,
+                    "conversation_title": "Synthetic task",
+                })
+                values = {
+                    "session_id": "$1", "session_name": "agy", "window_id": "@7",
+                    "pane_id": "%9", "pane_current_command": "agy", "pane_title": title,
+                }
+                line = SEP.join(values.get(field[2:-1], "") for field in LIST_PANES_FIELDS)
+                # A detached session must still contribute working badges.
+                snapshot = build_tree_snapshot([line], source="tmux-cc", connection_id="test")
+                session = snapshot.sessions[0]
+                window = session.windows[0]
+                self.assertFalse(session.iterm_attached)
+                self.assertEqual(window.panes[0].status, expected)
+                self.assertEqual(window.status, expected)
+                self.assertEqual(session.status, expected)
+                self.assertEqual(window.working_count, count)
+                self.assertEqual(session.working_count, count)
+                self.assertEqual(snapshot.working_sessions, count)
+
+    def test_names_cannot_forge_a_leading_spinner(self):
+        self.assertEqual(agy_title.format_title({
+            "agent_state": "idle", "conversation_title": "⠋  Synthetic\n task\x07",
+        }), "agy · ⠋ Synthetic task")
+        self.assertEqual(len(agy_title.format_title({"conversation_title": "x" * 1000})),
+                         len("agy · ") + 120)
+
+    def test_cwd_fallback_and_missing_or_invalid_fields(self):
+        self.assertEqual(agy_title.format_title({
+            "agent_state": "working", "cwd": "/tmp/example project/",
+        }), "⠋ agy · example project")
+        for data in (None, [], {}, {"conversation_title": 1, "cwd": []}):
+            with self.subTest(data=data):
+                self.assertEqual(agy_title.format_title(data), "agy")
+
+    def test_invalid_json_clears_a_previous_busy_title(self):
+        for raw in ("", "{invalid", "null", "[]"):
+            with self.subTest(raw=raw):
+                output = io.StringIO()
+                with patch("sys.argv", ["agy_title.py"]), patch("sys.stdin", io.StringIO(raw)), \
+                        contextlib.redirect_stdout(output):
+                    agy_title.main()
+                self.assertEqual(output.getvalue(), "agy\n")
+
+
+class TestAgyTitleInstallation(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="tmux-tree title test ")
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.path = self.home / ".gemini/antigravity-cli2/settings.json"
+        self.path.parent.mkdir(parents=True)
+        self.original = {
+            "model": "synthetic", "toolPermission": "strict",
+            "permissions": {"deny": ["command(example-delete)"]},
+            "notifications": True,
+            "statusLine": {"command": "python3 /example/agent-dev/statusline.py", "padding": 1},
+            "title": {"command": "python3 /example/agent-dev/title.py", "enabled": False},
+        }
+        self.path.write_text(json.dumps(self.original))
+        os.chmod(self.path, 0o600)
+
+    def test_migrates_only_title_and_restores_it_without_losing_later_settings(self):
+        self.assertEqual(agy_title.configure_profiles(self.home), [self.path])
+        installed = json.loads(self.path.read_text())
+        self.assertEqual({k: v for k, v in installed.items() if k != "title"},
+                         {k: v for k, v in self.original.items() if k != "title"})
+        self.assertTrue(installed["title"]["enabled"])
+        command = shlex.split(installed["title"]["command"])
+        self.assertEqual(Path(command[1]), Path(agy_title.__file__).resolve())
+        result = subprocess.run(command, input='{"agent_state":"working"}', text=True,
+                                capture_output=True, check=True, timeout=5)
+        self.assertEqual(result.stdout, "⠋ agy\n")
+        backup = self.path.parent / agy_title.BACKUP_NAME
+        saved = backup.read_bytes()
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(agy_title.configure_profiles(self.home), [])
+        self.assertEqual(backup.read_bytes(), saved)
+        installed["model"] = "later-user-choice"
+        self.path.write_text(json.dumps(installed))
+        self.assertEqual(agy_title.configure_profiles(self.home, uninstall=True), [self.path])
+        self.assertEqual(json.loads(self.path.read_text()), dict(self.original, model="later-user-choice"))
+        self.assertFalse(backup.exists())
+        self.assertEqual(agy_title.configure_profiles(self.home, uninstall=True), [])
+
+    def test_uninstall_keeps_later_title_edits(self):
+        agy_title.configure_profiles(self.home)
+        current = json.loads(self.path.read_text())
+        current["title"]["command"] = "my-new-title-command"
+        self.path.write_text(json.dumps(current))
+        self.assertEqual(agy_title.configure_profiles(self.home, uninstall=True), [])
+        self.assertEqual(json.loads(self.path.read_text()), current)
+
+    def test_absent_title_and_multiple_profiles(self):
+        self.original.pop("title")
+        self.path.write_text(json.dumps(self.original))
+        other = self.home / ".gemini/antigravity-cli/settings.json"
+        other.parent.mkdir()
+        other.write_text("{}")
+        self.assertEqual(set(agy_title.configure_profiles(self.home)), {self.path, other})
+        agy_title.configure_profiles(self.home, uninstall=True)
+        self.assertEqual(json.loads(self.path.read_text()), self.original)
+        self.assertEqual(json.loads(other.read_text()), {})
+
+    def test_profile_symlinks_are_preserved(self):
+        target = self.home / "linked settings.json"
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        agy_title.configure_profiles(self.home)
+        self.assertTrue(self.path.is_symlink())
+        agy_title.configure_profiles(self.home, uninstall=True)
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(json.loads(target.read_text()), self.original)
+
+
+if __name__ == "__main__":
+    unittest.main()

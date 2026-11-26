@@ -14,6 +14,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
 - **Works Locally and Over SSH**: Queries tmux state directly over iTerm2's active `TmuxConnection` channel, supporting both local macOS tmux servers and remote servers connected via `ssh -t host 'tmux -CC new -A -s main'`.
 - **Live Session Status Badges (`WORK` & `ATTN`)**:
   - **Working (`WORK N`)**: Detects active AI coding agent spinners (Codex, Claude Code, etc. via non-blank Braille spinners in `pane_title`) as well as running foreground commands (`ninja`, `make`, `cargo`, `pytest`, `python3`, etc.), rolling counts up to both window and session rows.
+  - **agy Integration**: Configures agy's native title command to expose its real working/idle state, including windows with no title spinner by default. Waiting for tool approval displays `ATTN` instead of `WORK`.
   - **Needs Attention (`ATTN N`)**: Detects tmux `window_bell_flag`, `@agent_notify_groups` unread notifications, prompt-waiting titles, and live iTerm2 per-pane `bellCount` increments on unfocused tabs, with a one-click **`Next Attn`** jump button.
 - **Compact `choose-tree` Layout & Single-Active-Window Mode**: Single-pane windows render on **one concise line** (`1: ssh · task title`), expanding child pane rows only for multi-pane splits (`[2p]`). Only the currently active tmux window stays visible in your iTerm2 window; inactive tmux windows are automatically hidden in the background so your tab bar stays clean.
 - **`choose-tree` Keyboard Navigation (`Ctrl+b w` / `Ctrl+b s`)**:
@@ -30,6 +31,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
 
 - macOS with **iTerm2** (Python API enabled)
 - `tmux` (local and/or remote over SSH)
+- Python 3.9+ for the installer and agy title helper; the sidebar uses iTerm2's bundled runtime.
 
 ## Installation
 
@@ -40,9 +42,10 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
    ./install.sh
    ```
 
-   `install.sh` performs two actions:
+   `install.sh` performs three actions:
    - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
    - Symlinks `tmux_tree_autolaunch.py` into `~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py`.
+   - Configures native working-state titles for existing `~/.gemini/antigravity-cli*/settings.json` profiles, preserving their status lines and other settings.
 
 2. Enable iTerm2's Python API:
    - Open **iTerm2 → Settings (`Cmd+,`) → General → Magic → Enable Python API**.
@@ -62,6 +65,44 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
    ssh -t your-host 'tmux -CC new -A -s main'
    ```
 
+### agy Working-State Integration
+
+This project owns `iterm2_tmux_tree/agy_title.py`; it does not depend on `agent-dev`.
+agy invokes the helper with its native JSON state and publishes the returned terminal title:
+
+| agy state | Title prefix | Sidebar |
+| --- | --- | --- |
+| `working`, `tool_use`, or legacy `thinking` | `⠋ agy` | WORK |
+| `tool_confirmation_pending=true` | `[?] agy` | ATTN |
+| `idle`, other states, or missing state | `agy` | No WORK marker |
+
+The helper reads only the supplied state, conversation title and working directory. It does
+not inspect transcripts or terminal output, and a persistent agy process alone is not treated
+as working. Window and session badges use the existing sidebar aggregation.
+
+To configure titles separately, including on a remote tmux host, run:
+
+```bash
+python3 /path/to/iterm2-tmux-tree/iterm2_tmux_tree/agy_title.py --install
+```
+
+Existing agy processes may need to exit and resume after their current task to load the new
+configuration. No iTerm2 or sidebar restart is required. Keep this repository at its installed
+path. Profiles outside `antigravity-cli*` can set `title.command` to the same Python/script
+command manually.
+
+Installation replaces an older `agent-dev` title command with this project's helper, while
+leaving its status line and notifications unchanged. The prior title setting is saved in
+`.iterm2-tmux-tree-title.json` next to each profile's `settings.json` (not the full account
+configuration). Reinstallation is idempotent; uninstallation restores only title settings
+that still match what this project installed and preserves subsequent user edits. During
+migration, rerunning the older `agent-dev` installer can reclaim the title command; rerun
+this project's title installer to switch it back.
+
+References: [agy title command](https://antigravity.google/docs/cli/title/),
+[native state fields](https://antigravity.google/docs/cli/statusline/#available-json-fields),
+[official title example](https://github.com/google-antigravity/antigravity-cli/blob/main/examples/title/title.sh).
+
 ## Architecture
 
 ```text
@@ -69,6 +110,7 @@ tmux_tree_autolaunch.py      Thin iTerm2 AutoLaunch entrypoint
 iterm2_tmux_tree/
 ├── models.py                Typed dataclasses for Pane, Window, Session, TreeSnapshot
 ├── parser.py                tmux format parser, ID normalizer, WORKING & ATTN rollup logic
+├── agy_title.py             Native agy state -> terminal title, profile install/uninstall
 ├── nav.py                   Pure-Python `choose-tree` cursor, collapse, filter, and `0-9` state machine
 ├── keyboard.py              iTerm2 KeystrokeMonitor/KeystrokeFilter + `@iterm2.RPC` handlers
 ├── local_tmux.py            Local tmux CLI fallback when no -CC connection is attached
