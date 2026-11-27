@@ -50,6 +50,17 @@ LIST_CLIENTS_FORMAT = SEP.join(
 SPINNER_RE = re.compile(r"^[\u2801-\u28ff◐◑◓◒⏳🔄]")
 LEADING_BRAILLE_RE = re.compile(r"^[\u2800-\u28ff◐◑◓◒⏳🔄✳•·]+\s*")
 
+# Native Codex title items: spinner, app-name, status, thread, project.
+# The explicit state also works when animations are disabled or over SSH.
+CODEX_STATE_RE = re.compile(
+    r"^(?:●\s+)?(?:[\u2801-\u28ff|/\\-]\s+)?codex\s*\|\s*"
+    r"(Starting|Ready|Working|Waiting|Thinking)(?:\s*\||$)",
+    re.IGNORECASE,
+)
+CODEX_ACTION_REQUIRED_RE = re.compile(
+    r"^(?:●\s+)?\[\s*[!.]\s*\]\s+Action Required\b", re.IGNORECASE,
+)
+
 ATTENTION_TITLE_RE = re.compile(
     r"(?:^\[\?\]|\b(?:waiting\s+for\s+(?:input|approval|permission)"
     r"|needs\s+(?:input|approval|attention)|permission\s+required)\b)",
@@ -220,11 +231,23 @@ def classify_pane_status(
     stripped_title = pane_title.lstrip()
 
     has_spinner = bool(SPINNER_RE.match(stripped_title))
-    title_attention = bool(ATTENTION_TITLE_RE.search(stripped_title))
+    codex_state = CODEX_STATE_RE.match(stripped_title)
+    codex_blocked = bool(CODEX_ACTION_REQUIRED_RE.match(stripped_title))
+    # Do not interpret a managed Codex thread's name as another status signal.
+    title_attention = codex_blocked or (
+        codex_state is None and bool(ATTENTION_TITLE_RE.search(stripped_title))
+    )
 
     is_working = False
     work_reason = ""
-    if has_spinner:
+    if codex_blocked:
+        pass
+    elif codex_state is not None:
+        # Native "Waiting" means waiting for a background terminal, not input.
+        is_working = codex_state.group(1).lower() != "ready"
+        if is_working:
+            work_reason = "Codex " + codex_state.group(1).lower()
+    elif has_spinner:
         is_working = True
         work_reason = "active spinner"
     elif cmd_lower and cmd_lower not in IDLE_COMMANDS and cmd_lower not in AGENT_COMMANDS:

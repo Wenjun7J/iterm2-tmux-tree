@@ -15,6 +15,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
 - **Live Session Status Badges (`WORK` & `ATTN`)**:
   - **Working (`WORK N`)**: Detects active AI coding agent spinners (Codex, Claude Code, etc. via non-blank Braille spinners in `pane_title`) as well as running foreground commands (`ninja`, `make`, `cargo`, `pytest`, `python3`, etc.), rolling counts up to both window and session rows.
   - **agy Integration**: Configures agy's native title command to expose its real working/idle state, including windows with no title spinner by default. Waiting for tool approval displays `ATTN` instead of `WORK`.
+  - **Codex Integration**: Configures native title state items, detects WORK even with animations disabled, and recognizes both blinking phases of `Action Required` as ATTN.
   - **Needs Attention (`ATTN N`)**: Detects tmux `window_bell_flag`, `@agent_notify_groups` unread notifications, prompt-waiting titles, and live iTerm2 per-pane `bellCount` increments on unfocused tabs, with a one-click **`Next Attn`** jump button.
 - **Compact `choose-tree` Layout & Single-Active-Window Mode**: Single-pane windows render on **one concise line** (`1: ssh · task title`), expanding child pane rows only for multi-pane splits (`[2p]`). Only the currently active tmux window stays visible in your iTerm2 window; inactive tmux windows are automatically hidden in the background so your tab bar stays clean.
 - **`choose-tree` Keyboard Navigation (`Ctrl+b w` / `Ctrl+b s`)**:
@@ -33,7 +34,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
 
 - macOS with **iTerm2** (Python API enabled)
 - `tmux` (local and/or remote over SSH)
-- Python 3.9+ for the installer and agy title helper; the sidebar uses iTerm2's bundled runtime.
+- Python 3.11+ for installation/uninstallation (stdlib TOML parsing). The sidebar and agy title helper still support Python 3.9+; the sidebar uses iTerm2's bundled runtime.
 
 ## Installation
 
@@ -47,7 +48,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
    `install.sh` performs three actions:
    - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
    - Symlinks `tmux_tree_autolaunch.py` into `~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py`.
-   - Configures native working-state titles for existing `~/.gemini/antigravity-cli*/settings.json` profiles, preserving their status lines and other settings.
+   - Configures native working-state titles for existing agy (`~/.gemini/antigravity-cli*/settings.json`) and Codex (`~/.codex*/config.toml`) profiles, preserving status lines, notification callbacks, permissions and other settings.
 
 2. Enable iTerm2's Python API:
    - Open **iTerm2 → Settings (`Cmd+,`) → General → Magic → Enable Python API**.
@@ -105,6 +106,49 @@ References: [agy title command](https://antigravity.google/docs/cli/title/),
 [native state fields](https://antigravity.google/docs/cli/statusline/#available-json-fields),
 [official title example](https://github.com/google-antigravity/antigravity-cli/blob/main/examples/title/title.sh).
 
+### Codex Working-State Integration
+
+The installer manages only `[tui].terminal_title`, using Codex's own live state:
+
+```toml
+[tui]
+terminal_title = ["spinner", "app-name", "status", "thread", "project"]
+```
+
+| Native title | Sidebar |
+| --- | --- |
+| `codex \| Starting/Working/Thinking \| …` (with or without a spinner) | WORK |
+| `codex \| Waiting \| …` | WORK: Codex is waiting for a background command |
+| `[ ! ] Action Required \| …` or `[ . ] Action Required \| …` | ATTN: approval or user input is required |
+| `codex \| Ready \| …` | No WORK marker; existing unread bell/notification signals still apply |
+
+This uses native title metadata, not process lifetime, screen scraping or conversation logs.
+It works across detached sessions and SSH because titles are queried through tmux. Completion
+notifications continue through the existing `notify` callback/BEL configuration; the installer
+does not replace that callback or add a second notification sender. Native title state follows
+the thread displayed by each Codex TUI, not every internal background thread independently.
+
+Configure titles separately on the host running Codex, or select a custom `CODEX_HOME`:
+
+```bash
+python3 /path/to/iterm2-tmux-tree/iterm2_tmux_tree/codex_title.py --install
+python3 /path/to/iterm2-tmux-tree/iterm2_tmux_tree/codex_title.py --install --profile /path/to/codex-home
+```
+
+The original title setting alone is saved in `.iterm2-tmux-tree-title.json` beside each
+`config.toml`. Reinstallation is idempotent; uninstall restores the previous title if it has
+not since been edited by the user. Comments and unrelated TOML settings are retained. The
+installer rejects unsupported layouts rather than rewriting unrelated settings.
+
+Existing Codex processes load the title configuration when restarted/resumed after their
+current task. Restart the Tmux Tree script via iTerm2 Scripts to load the updated parser.
+No tmux server restart is needed. Validated with Codex CLI 0.175.0, including a real TUI
+with animations disabled, an isolated tmux server and a local mock model.
+
+References: [Codex title configuration](https://developers.openai.com/codex/config-reference/#tui-terminal-title),
+[0.175.0 native title rendering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/chatwidget/status_surfaces.rs),
+[native run-state definitions](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/chatwidget/statusline_state.rs).
+
 ## Architecture
 
 ```text
@@ -113,6 +157,7 @@ iterm2_tmux_tree/
 ├── models.py                Typed dataclasses for Pane, Window, Session, TreeSnapshot
 ├── parser.py                tmux format parser, ID normalizer, WORKING & ATTN rollup logic
 ├── agy_title.py             Native agy state -> terminal title, profile install/uninstall
+├── codex_title.py           Native Codex title configuration, profile install/uninstall
 ├── nav.py                   Pure-Python `choose-tree` cursor, collapse, filter, and `0-9` state machine
 ├── keyboard.py              iTerm2 KeystrokeMonitor/KeystrokeFilter + `@iterm2.RPC` handlers
 ├── local_tmux.py            Local tmux CLI fallback when no -CC connection is attached
@@ -155,6 +200,13 @@ Run the unit test suite with standard Python (no virtual environment required):
 
 ```bash
 python3 -m unittest discover -s tests -v
+```
+
+Optional native Codex integration check (requires local `codex` and `tmux`; no external model
+calls, real credentials, notifications or existing tmux sessions):
+
+```bash
+python3 tests/native_codex_status.py
 ```
 
 ## Uninstall

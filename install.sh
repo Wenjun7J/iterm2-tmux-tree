@@ -20,8 +20,15 @@ if [[ ! -f "${ENTRYPOINT}" ]]; then
   exit 1
 fi
 
+if ! python3 -c 'import tomllib' 2>/dev/null; then
+  echo "Error: installation requires Python 3.11+ to safely update Codex TOML settings." >&2
+  exit 1
+fi
+
 echo "Configuring agy working-state titles for existing profiles..."
 python3 "${SCRIPT_DIR}/iterm2_tmux_tree/agy_title.py" --install
+echo "Configuring Codex working-state titles for existing profiles..."
+python3 "${SCRIPT_DIR}/iterm2_tmux_tree/codex_title.py" --install
 
 chmod +x "${ENTRYPOINT}"
 
