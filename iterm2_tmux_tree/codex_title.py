@@ -43,49 +43,59 @@ def _statements(text: str) -> Iterable[str]:
             break
 
 
-def patch_terminal_title(text: str, items: Optional[List[str]]) -> str:
-    """Edit only [tui].terminal_title, preserving other text and validating semantics."""
+def patch_config(text: str, table: str, updates: Dict[str, Any]) -> str:
+    """Patch owned root/[tui] keys; None removes a key. Preserve all other settings."""
+    if table not in ("", "tui"):
+        raise ValueError("Only root and tui settings are supported")
     expected = copy.deepcopy(load_toml(text))
-    tui = expected.setdefault("tui", {})
-    if items is None:
-        tui.pop("terminal_title", None)
-    else:
-        tui["terminal_title"] = items
+    destination = expected.setdefault(table, {}) if table else expected
+    for key, value in updates.items():
+        if value is None:
+            destination.pop(key, None)
+        else:
+            destination[key] = value
     output: List[str] = []
-    in_tui = False
-    found_tui = False
-    written = False
+    current = ""
+    found = not table
+    remaining = dict(updates)
 
-    def append_title() -> None:
-        nonlocal written
-        if written or items is None:
-            return
-        if output and not output[-1].endswith("\n"):
-            output.append("\n")
-        output.append("terminal_title = " + json.dumps(items, ensure_ascii=False) + "\n")
-        written = True
+    def append_remaining() -> None:
+        for key, value in remaining.items():
+            if value is not None:
+                if output and not output[-1].endswith("\n"):
+                    output.append("\n")
+                output.append(key + " = " + json.dumps(value, ensure_ascii=False) + "\n")
+        remaining.clear()
 
     for statement in _statements(text):
         parsed = load_toml(statement)
         if statement.lstrip().startswith("["):
-            if in_tui:
-                append_title()
-            in_tui = parsed == {"tui": {}}
-            found_tui = found_tui or in_tui
+            if current == table:
+                append_remaining()
+            current = "tui" if parsed == {"tui": {}} else None
+            found = found or current == table
             output.append(statement)
-        elif in_tui and set(parsed) == {"terminal_title"}:
-            append_title()
+        elif current == table and len(parsed) == 1 and next(iter(parsed)) in updates:
+            key = next(iter(parsed))
+            value = updates[key]
+            if value is not None:
+                output.append(key + " = " + json.dumps(value, ensure_ascii=False) + "\n")
+            remaining.pop(key, None)
         else:
             output.append(statement)
-    if in_tui:
-        append_title()
-    if not found_tui:
-        output.append("\n[tui]\n")
-        append_title()
+    if current == table:
+        append_remaining()
+    if not found:
+        output.append("\n[" + table + "]\n")
+        append_remaining()
     result = "".join(output)
     if load_toml(result) != expected:
-        raise ValueError("Cannot safely edit terminal_title without changing unrelated settings")
+        raise ValueError("Cannot safely edit configuration without changing unrelated settings")
     return result
+
+
+def patch_terminal_title(text: str, items: Optional[List[str]]) -> str:
+    return patch_config(text, "tui", {"terminal_title": items})
 
 
 def _write_text(path: Path, text: str) -> None:

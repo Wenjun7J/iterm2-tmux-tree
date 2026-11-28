@@ -29,6 +29,8 @@ echo "Configuring agy working-state titles for existing profiles..."
 python3 "${SCRIPT_DIR}/iterm2_tmux_tree/agy_title.py" --install
 echo "Configuring Codex working-state titles for existing profiles..."
 python3 "${SCRIPT_DIR}/iterm2_tmux_tree/codex_title.py" --install
+echo "Installing completion notifications, tmux hooks, and notification cleanup..."
+python3 "${SCRIPT_DIR}/iterm2_tmux_tree/notification_setup.py" --install
 
 chmod +x "${ENTRYPOINT}"
 

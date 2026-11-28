@@ -17,6 +17,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
   - **agy Integration**: Configures agy's native title command to expose its real working/idle state, including windows with no title spinner by default. Waiting for tool approval displays `ATTN` instead of `WORK`.
   - **Codex Integration**: Configures native title state items, detects WORK even with animations disabled, and recognizes both blinking phases of `Action Required` as ATTN.
   - **Needs Attention (`ATTN N`)**: Detects tmux `window_bell_flag`, `@agent_notify_groups` unread notifications, prompt-waiting titles, and live iTerm2 per-pane `bellCount` increments on unfocused tabs, with a one-click **`Next Attn`** jump button.
+  - **Completion Notifications**: Owns Codex completion callbacks, BEL hooks, deduplication, silent macOS banners, seen acknowledgements and scheduled expiry. Existing `agent-dev` notification entrypoints are migrated in place.
 - **Compact `choose-tree` Layout & Single-Active-Window Mode**: Single-pane windows render on **one concise line** (`1: ssh · task title`), expanding child pane rows only for multi-pane splits (`[2p]`). Only the currently active tmux window stays visible in your iTerm2 window; inactive tmux windows are automatically hidden in the background so your tab bar stays clean.
 - **`choose-tree` Keyboard Navigation (`Ctrl+b w` / `Ctrl+b s`)**:
   - Works **out-of-the-box (`^B:ON`)** with synchronous modal `KeystrokeFilter` acquisition and zero stray character replay:
@@ -45,10 +46,11 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
    ./install.sh
    ```
 
-   `install.sh` performs three actions:
+   `install.sh` performs four actions:
    - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
    - Symlinks `tmux_tree_autolaunch.py` into `~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py`.
    - Configures native working-state titles for existing agy (`~/.gemini/antigravity-cli*/settings.json`) and Codex (`~/.codex*/config.toml`) profiles, preserving status lines, notification callbacks, permissions and other settings.
+   - Installs notification callbacks and tmux hooks through the existing compatibility paths, and takes over the existing notification-expiry LaunchAgent. Custom third-party Codex callbacks are preserved.
 
 2. Enable iTerm2's Python API:
    - Open **iTerm2 → Settings (`Cmd+,`) → General → Magic → Enable Python API**.
@@ -124,8 +126,8 @@ terminal_title = ["spinner", "app-name", "status", "thread", "project"]
 
 This uses native title metadata, not process lifetime, screen scraping or conversation logs.
 It works across detached sessions and SSH because titles are queried through tmux. Completion
-notifications continue through the existing `notify` callback/BEL configuration; the installer
-does not replace that callback or add a second notification sender. Native title state follows
+notifications use the notification integration below. The title-only installer does not
+replace callbacks or add another sender. Native title state follows
 the thread displayed by each Codex TUI, not every internal background thread independently.
 
 Configure titles separately on the host running Codex, or select a custom `CODEX_HOME`:
@@ -149,6 +151,56 @@ References: [Codex title configuration](https://developers.openai.com/codex/conf
 [0.175.0 native title rendering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/chatwidget/status_surfaces.rs),
 [native run-state definitions](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/chatwidget/statusline_state.rs).
 
+### Notification Chain (Migrated from agent-dev)
+
+`iterm2_tmux_tree/notifications.py` owns Codex completion callbacks, per-thread/turn
+deduplication, ordinary BEL notifications, desktop banner grouping, seen acknowledgements
+and expiry. The tmux option names and notification group IDs are retained, so existing
+unread state and banners remain compatible with the sidebar.
+
+- Codex completion callbacks write BEL to the originating pane's terminal output. They read
+  only matching thread metadata for the title. Different internal threads receive separate
+  banners; repeated thread/turn callbacks are suppressed. Generic bells are throttled for
+  three seconds per window.
+- Waiting-for-input notifications continue through native BEL. Codex's completion BEL is
+  excluded from its TUI notification list to avoid duplicating the callback. Existing disabled
+  notification settings are respected. Account credentials and permission policies are unchanged.
+- `terminal-notifier` sends silent macOS banners. Visiting a window withdraws its banner
+  groups; expiry runs every ten minutes and removes notices before they exceed 24 hours.
+  If `terminal-notifier` is unavailable, tmux unread flags and sidebar ATTN still work.
+- Notification clicks retain the previous tmux/AppleScript fallback. Routing clicks through
+  Tree's native activation API is a separate migration step.
+
+Install notifications independently with:
+
+```bash
+python3 iterm2_tmux_tree/notification_setup.py --install
+```
+
+This retargets `~/.config/tmux/agent-notify.py` and `agent-notify.conf` to this repository.
+Already-running agents that cached the old callback path use the new implementation on
+their next callback, without a restart. The existing `~/.tmux.conf` notification source
+line is reused; a marked source block is added only when missing. tmux base settings and
+agy's footer/status-line scripts are not migrated.
+
+The LaunchAgent keeps the compatibility label `local.agent-dev.notification-expiry` and
+is replaced in place, avoiding duplicate jobs. Its implementation and installation are now
+owned by this project. Existing banners may retain old absolute click commands until they
+are viewed or expire; keep the old repository during this transition.
+
+Installation backs up only owned notification settings and compatibility resources under
+`~/.local/state/iterm2-tmux-tree/notifications-install.json` (respecting `XDG_STATE_HOME`).
+Plans are validated before writes, file-write failures roll back, and repeat installation is
+idempotent. Uninstallation restores prior notification settings while preserving later edits
+to other profile settings. A custom `notify` callback is skipped rather than overwritten.
+
+Use `--home /temporary/home --skip-runtime` for isolated installation checks. For a custom
+home, live tmux/launchd activation is always skipped. On the real macOS home, installation
+reloads notification hooks and replaces the LaunchAgent; it does not switch live windows or
+send test notifications. Errors are logged to `~/.local/state/iterm2-tmux-tree/agent-notify.log`.
+Avoid rerunning the older `agent-dev` installer after migration, as it can reclaim the legacy
+symlinks; this project's installer can reapply ownership.
+
 ## Architecture
 
 ```text
@@ -158,6 +210,9 @@ iterm2_tmux_tree/
 ├── parser.py                tmux format parser, ID normalizer, WORKING & ATTN rollup logic
 ├── agy_title.py             Native agy state -> terminal title, profile install/uninstall
 ├── codex_title.py           Native Codex title configuration, profile install/uninstall
+├── notifications.py         Completion/BEL callbacks, desktop banners, seen/expiry handling
+├── notification_setup.py    Notification profiles, compatibility links and LaunchAgent
+├── focus-iterm.applescript  Existing notification-click fallback
 ├── nav.py                   Pure-Python `choose-tree` cursor, collapse, filter, and `0-9` state machine
 ├── keyboard.py              iTerm2 KeystrokeMonitor/KeystrokeFilter + `@iterm2.RPC` handlers
 ├── local_tmux.py            Local tmux CLI fallback when no -CC connection is attached
@@ -207,7 +262,11 @@ calls, real credentials, notifications or existing tmux sessions):
 
 ```bash
 python3 tests/native_codex_status.py
+python3 tests/native_codex_notifications.py
 ```
+
+The notification integration check runs real Codex main/fork/temporary-thread callbacks
+against the migrated handler and an isolated tmux server; desktop notifications are disabled.
 
 ## Uninstall
 
