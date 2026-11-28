@@ -6,7 +6,7 @@ import enum
 import unittest
 from typing import Any, Dict, List
 
-from iterm2_tmux_tree.keyboard import ItermKeyboardController
+from iterm2_tmux_tree.keyboard import ItermKeyboardController, decode_keystroke
 from iterm2_tmux_tree.models import PaneNode, SessionNode, TreeSnapshot, WindowNode
 from iterm2_tmux_tree.nav import TreeNavController
 
@@ -19,6 +19,8 @@ class _Modifier(enum.Enum):
 
 
 class _Keycode(enum.Enum):
+    ANSI_S = 1
+    ANSI_C = 8
     ANSI_B = 11
     RETURN = 36
     ESCAPE = 53
@@ -78,17 +80,34 @@ class _FakeIterm2:
     def __init__(self, events: List[str], active_session: _FakeSession) -> None:
         self.events = events
         self.active_session = active_session
+        self.active_filters: List[Any] = []
+        self.max_concurrent_filters = 0
+        self.already_subscribed_count = 0
+        self.effective_patterns: List[Any] = []
 
-    def KeystrokeFilter(self, _conn: Any, _patterns: Any) -> Any:
-        events = self.events
+    def KeystrokeFilter(self, _conn: Any, patterns: Any) -> Any:
+        parent = self
+        pat_list = list(patterns)
 
         class _FilterCtx:
             async def __aenter__(self) -> "_FilterCtx":
-                events.append("filter_enter")
+                parent.active_filters.append(self)
+                if len(parent.active_filters) > parent.max_concurrent_filters:
+                    parent.max_concurrent_filters = len(parent.active_filters)
+                if len(parent.active_filters) == 1:
+                    parent.effective_patterns = pat_list
+                else:
+                    # Mirrors iTerm2 `ALREADY_SUBSCRIBED`: new patterns are ignored while an older filter is open.
+                    parent.already_subscribed_count += 1
+                parent.events.append("filter_enter")
                 return self
 
             async def __aexit__(self, _t: Any, _v: Any, _tb: Any) -> None:
-                events.append("filter_exit")
+                if self in parent.active_filters:
+                    parent.active_filters.remove(self)
+                if not parent.active_filters:
+                    parent.effective_patterns = []
+                parent.events.append("filter_exit")
 
         return _FilterCtx()
 
@@ -326,9 +345,13 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
                 "broadcast",
                 "create_window_in_current_session",
                 "filter_exit",
+                "filter_enter",
                 "refresh",
             ],
         )
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
         self.assertFalse(nav.prefix_pending)
         self.assertFalse(nav.active)
         self.assertEqual(active_sess.sent_texts, [])
@@ -352,8 +375,93 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("create_window_in_current_session", events)
         self.assertIn("filter_exit", events)
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
         self.assertFalse(nav.prefix_pending)
         self.assertEqual(active_sess.sent_texts, [])
+
+    async def test_full_ctrl_b_s_and_enter_lifecycle_swallows_s_and_enter_without_double_subscribe(
+        self,
+    ) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        observed_patterns_during_activate: List[List[Any]] = []
+
+        class _InspectingBridge(_FakeBridge):
+            async def activate_target(self, **kwargs: Any) -> Dict[str, Any]:
+                observed_patterns_during_activate.append(
+                    list(fake_it.effective_patterns[0].keycodes) if fake_it.effective_patterns else []
+                )
+                return await super().activate_target(**kwargs)
+
+        bridge = _InspectingBridge(events)
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append(f"broadcast(active={nav.active})")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+        )
+
+        # 1. Startup installs the resting Ctrl+b prefix filter.
+        await ctrl.sync_filter_state()
+        self.assertEqual(len(fake_it.effective_patterns), 1)
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+
+        # 2. Pressing Ctrl+b MUST exit the prefix filter BEFORE entering the modal filter
+        # so iTerm2 never returns ALREADY_SUBSCRIBED and actually filters `s` and `Enter`.
+        await ctrl._handle_keystroke(
+            _FakeKeystroke(
+                "\x02",
+                keycode=_Keycode.ANSI_B,
+                modifiers=[_Modifier.CONTROL],
+                characters_ignoring_modifiers="b",
+            )
+        )
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+        self.assertIn(_Keycode.ANSI_S, fake_it.effective_patterns[0].keycodes)
+        self.assertIn(_Keycode.RETURN, fake_it.effective_patterns[0].keycodes)
+
+        # 3. Pressing `s` opens sessions mode while modal filter stays active.
+        await ctrl._handle_keystroke(_FakeKeystroke("s", keycode=_Keycode.ANSI_S))
+        self.assertTrue(nav.active)
+        self.assertEqual(nav.mode, "sessions")
+        self.assertIn(_Keycode.RETURN, fake_it.effective_patterns[0].keycodes)
+
+        # 4. Pressing `Enter` runs activate_target WHILE RETURN is still filtered,
+        # then exits modal filter and cleanly restores the resting Ctrl+b filter.
+        await ctrl._handle_keystroke(_FakeKeystroke("\r", keycode=_Keycode.RETURN))
+        self.assertEqual(len(observed_patterns_during_activate), 1)
+        self.assertIn(_Keycode.RETURN, observed_patterns_during_activate[0])
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+        self.assertEqual(active_sess.sent_texts, [])
+
+    def test_decode_keystroke_ignores_unmapped_keycode_value_error(self) -> None:
+        class _BadKeycodeStroke:
+            characters = "x"
+            characters_ignoring_modifiers = "x"
+            modifiers: List[Any] = []
+
+            @property
+            def keycode(self) -> Any:
+                raise ValueError("10 is not a valid Keycode")
+
+        key, ctrl, shift, alt, cmd, raw = decode_keystroke(_BadKeycodeStroke(), _FakeIterm2)
+        self.assertEqual((key, ctrl, shift, alt, cmd, raw), ("x", False, False, False, False, "x"))
 
 
 if __name__ == "__main__":

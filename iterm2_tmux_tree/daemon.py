@@ -183,7 +183,7 @@ async def run_daemon(connection: Any) -> None:
         try:
             if action == "activate":
                 nav.close_nav()
-                keyboard.notify_nav_closed()
+                await keyboard.sync_filter_state()
                 result = await bridge.activate_target(
                     connection_id=payload.get("connection_id"),
                     session_id=payload.get("session_id"),
@@ -217,11 +217,13 @@ async def run_daemon(connection: Any) -> None:
                 )
             elif action == "next_attention":
                 nav.close_nav()
-                keyboard.notify_nav_closed()
+                await keyboard.sync_filter_state()
                 result = await bridge.jump_next_attention()
             elif action == "set_prefix_enabled":
                 nav.prefix_enabled = bool(payload.get("enabled", True))
-                keyboard.notify_prefix_setting_changed()
+                if not nav.prefix_enabled:
+                    nav.close_nav()
+                await keyboard.sync_filter_state()
                 await broadcast_nav_now()
                 return {"ok": True, "prefix_enabled": nav.prefix_enabled}
             elif action == "nav_mode":
@@ -232,7 +234,7 @@ async def run_daemon(connection: Any) -> None:
                 return {"ok": True, "mode": nav.mode}
             elif action == "nav_cancel":
                 nav.close_nav()
-                keyboard.notify_nav_closed()
+                await keyboard.sync_filter_state()
                 await broadcast_nav_now()
                 return {"ok": True}
             elif action == "refresh":

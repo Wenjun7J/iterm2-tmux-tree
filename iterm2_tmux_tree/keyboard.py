@@ -14,7 +14,7 @@ logger = logging.getLogger("iterm2_tmux_tree.keyboard")
 
 PREFIX_TIMEOUT_SECONDS = 2.5
 NAV_IDLE_TIMEOUT_SECONDS = 30.0
-POST_ACTIVATE_RELEASE_DELAY_SECONDS = 0.05
+POST_ACTIVATE_RELEASE_DELAY_SECONDS = 0.08
 
 # Standard macOS virtual keycodes (matching `iterm2.Keycode` values).
 VK_ANSI_B = 11
@@ -47,7 +47,10 @@ def decode_keystroke(
     raw_chars = getattr(keystroke, "characters", "") or ""
     ign_chars = getattr(keystroke, "characters_ignoring_modifiers", "") or ""
 
-    keycode_obj = getattr(keystroke, "keycode", None)
+    try:
+        keycode_obj = getattr(keystroke, "keycode", None)
+    except ValueError:
+        keycode_obj = None
     vk = getattr(keycode_obj, "value", keycode_obj)
 
     if vk == VK_ESCAPE or raw_chars == "\x1b":
@@ -77,7 +80,15 @@ def decode_keystroke(
 
 
 class ItermKeyboardController:
-    """Handles `@iterm2.RPC` entrypoints and optional `Ctrl+b` navigation safely."""
+    """Handles `@iterm2.RPC` entrypoints and `Ctrl+b` navigation with one exclusive KeystrokeFilter.
+
+    iTerm2 allows only a single global (`session="all"`) `KEYSTROKE_FILTER` subscription
+    per connection (and `iterm2.notifications` keys it globally by `(None, KEYSTROKE_FILTER)`
+    while silently swallowing `ALREADY_SUBSCRIBED`). Keeping at most one active
+    `KeystrokeFilter` at a time and always exiting the previous filter before entering
+    the next ensures modal filtering (`s`, `c`, `j`/`k`, `0-9`, `Enter`) actually activates
+    and swallows every keystroke while operating the sidebar.
+    """
 
     def __init__(
         self,
@@ -97,30 +108,36 @@ class ItermKeyboardController:
         self._get_snapshot = get_snapshot
         self._broadcast_state = broadcast_state
         self._refresh_state = refresh_state or broadcast_state
-        self._prefix_changed = asyncio.Event()
-        self._modal_lock = asyncio.Lock()
-        self._active_modal_filter: Optional[Any] = None
+        self._filter_lock = asyncio.Lock()
+        self._active_filter: Optional[Any] = None
+        self._active_filter_mode: str = "none"  # "none" | "prefix" | "modal"
         self._ctrl_b_pattern_cache: Optional[Any] = None
         self._modal_pattern_cache: Optional[Any] = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
-    def _spawn_release(self) -> None:
+    def _spawn_sync_filter(self) -> None:
         try:
-            task = asyncio.create_task(self._release_modal_filter())
+            task = asyncio.create_task(self.sync_filter_state())
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
         except RuntimeError:
             pass
 
     def notify_prefix_setting_changed(self) -> None:
-        self._prefix_changed.set()
         if not self._nav.prefix_enabled and (self._nav.prefix_pending or self._nav.active):
             self._nav.close_nav()
-            self._spawn_release()
+        self._spawn_sync_filter()
 
     def notify_nav_closed(self) -> None:
         if not self._nav.prefix_pending and not self._nav.active:
-            self._spawn_release()
+            self._spawn_sync_filter()
+
+    def _desired_filter_mode(self) -> str:
+        if self._nav.prefix_pending or self._nav.active:
+            return "modal"
+        if self._nav.prefix_enabled:
+            return "prefix"
+        return "none"
 
     def _build_ctrl_b_pattern(self) -> Any:
         if self._ctrl_b_pattern_cache is not None:
@@ -149,37 +166,51 @@ class ItermKeyboardController:
         self._modal_pattern_cache = pattern
         return pattern
 
-    async def _ensure_modal_filter(self) -> bool:
-        """Synchronously await `KeystrokeFilter.__aenter__` before entering modal nav."""
-        async with self._modal_lock:
-            if self._active_modal_filter is not None:
-                return True
-            try:
-                flt = self._iterm2.KeystrokeFilter(
-                    self._connection, [self._build_modal_pattern()]
-                )
-                await flt.__aenter__()
-                self._active_modal_filter = flt
-                logger.info("Acquired modal KeystrokeFilter")
-                return True
-            except Exception as exc:
-                logger.warning("Could not acquire modal KeystrokeFilter: %s", exc)
-                return False
+    async def _set_filter_mode_unlocked(self, target_mode: str) -> bool:
+        """Transition the single global `KeystrokeFilter` to `none`, `prefix`, or `modal`."""
+        if self._active_filter_mode == target_mode and (
+            target_mode == "none" or self._active_filter is not None
+        ):
+            return True
 
-    async def _release_modal_filter(self, *, delay: float = 0.0) -> None:
-        """Release the active modal `KeystrokeFilter` after an optional settle delay."""
+        prev_mode = self._active_filter_mode
+        if self._active_filter is not None:
+            prev = self._active_filter
+            self._active_filter = None
+            self._active_filter_mode = "none"
+            try:
+                await prev.__aexit__(None, None, None)
+            except Exception as exc:
+                logger.warning("Error exiting %s KeystrokeFilter: %s", prev_mode, exc)
+
+        if target_mode == "none":
+            if prev_mode != "none":
+                logger.info("KeystrokeFilter mode: %s -> none", prev_mode)
+            return True
+
+        patterns = (
+            [self._build_modal_pattern()]
+            if target_mode == "modal"
+            else [self._build_ctrl_b_pattern()]
+        )
+        try:
+            flt = self._iterm2.KeystrokeFilter(self._connection, patterns)
+            await flt.__aenter__()
+            self._active_filter = flt
+            self._active_filter_mode = target_mode
+            logger.info("KeystrokeFilter mode: %s -> %s", prev_mode, target_mode)
+            return True
+        except Exception as exc:
+            logger.warning("Could not acquire %s KeystrokeFilter: %s", target_mode, exc)
+            return False
+
+    async def sync_filter_state(self, *, delay: float = 0.0) -> bool:
+        """Synchronize the single global `KeystrokeFilter` with current `TreeNavController` state."""
         if delay > 0:
             await asyncio.sleep(delay)
-        async with self._modal_lock:
-            flt = self._active_modal_filter
-            if flt is None:
-                return
-            self._active_modal_filter = None
-            try:
-                await flt.__aexit__(None, None, None)
-                logger.info("Released modal KeystrokeFilter")
-            except Exception as exc:
-                logger.debug("Error releasing modal KeystrokeFilter: %s", exc)
+        async with self._filter_lock:
+            desired = self._desired_filter_mode()
+            return await self._set_filter_mode_unlocked(desired)
 
     async def _send_literal_ctrl_b(self) -> None:
         """Forward a single literal Ctrl+b (`\\x02`) only when the user presses Ctrl+b twice."""
@@ -194,12 +225,14 @@ class ItermKeyboardController:
             logger.debug("Could not forward literal Ctrl+b to active session: %s", exc)
 
     async def open_choose_tree(self, mode: str) -> None:
-        """Acquire modal filter first, then enter `choose-tree` navigation (`windows`/`sessions`/`attention`)."""
-        acquired = await self._ensure_modal_filter()
-        if not acquired:
-            return
+        """Activate modal filter first, then broadcast `choose-tree` navigation."""
         snap = await self._get_snapshot()
         self._nav.open_nav(snap, mode)
+        acquired = await self.sync_filter_state()
+        if not acquired:
+            self._nav.close_nav()
+            await self.sync_filter_state()
+            return
         logger.info("Opened choose-tree navigation (mode=%s, cursor=%s)", mode, self._nav.cursor_key)
         await self._broadcast_state()
 
@@ -226,7 +259,7 @@ class ItermKeyboardController:
         async def tmux_tree_next_attention() -> None:
             logger.info("RPC invoked: tmux_tree_next_attention()")
             self._nav.close_nav()
-            await self._release_modal_filter()
+            await self.sync_filter_state()
             await self._bridge.jump_next_attention()
             await self._refresh_state()
 
@@ -234,7 +267,7 @@ class ItermKeyboardController:
         async def tmux_tree_new_window() -> None:
             logger.info("RPC invoked: tmux_tree_new_window()")
             self._nav.close_nav()
-            await self._release_modal_filter()
+            await self.sync_filter_state()
             await self._bridge.create_window_in_current_session()
             await self._refresh_state()
 
@@ -250,28 +283,8 @@ class ItermKeyboardController:
             except Exception as exc:
                 logger.warning("Failed to register RPC %s: %s", rpc, exc)
 
-    async def _prefix_filter_loop(self) -> None:
-        """Hold a `KeystrokeFilter` for `Ctrl+b` whenever `^B:ON` is enabled."""
-        it = self._iterm2
-        while True:
-            self._prefix_changed.clear()
-            if not self._nav.prefix_enabled:
-                await self._prefix_changed.wait()
-                continue
-            try:
-                pattern = self._build_ctrl_b_pattern()
-                async with it.KeystrokeFilter(self._connection, [pattern]):
-                    while self._nav.prefix_enabled:
-                        await self._prefix_changed.wait()
-                        self._prefix_changed.clear()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Prefix KeystrokeFilter paused: %s", exc)
-                await asyncio.sleep(2.0)
-
     async def _monitor_loop(self) -> None:
-        """Process incoming iTerm2 keystrokes during modal `choose-tree` or optional `^B:ON`."""
+        """Process incoming iTerm2 keystrokes during modal `choose-tree` or `^B:ON`."""
         it = self._iterm2
         while True:
             try:
@@ -291,9 +304,9 @@ class ItermKeyboardController:
                             )
                         except asyncio.TimeoutError:
                             if self._nav.prefix_pending or self._nav.active:
-                                logger.info("Keyboard navigation timed out; closing modal filter")
+                                logger.info("Keyboard navigation timed out; restoring resting filter")
                                 self._nav.close_nav()
-                                await self._release_modal_filter()
+                                await self.sync_filter_state()
                                 await self._broadcast_state()
                             continue
 
@@ -303,7 +316,7 @@ class ItermKeyboardController:
             except Exception as exc:
                 logger.warning("KeystrokeMonitor unavailable (Toolbelt UI still active): %s", exc)
                 self._nav.close_nav()
-                await self._release_modal_filter()
+                await self.sync_filter_state()
                 await asyncio.sleep(5.0)
 
     async def _handle_keystroke(self, keystroke: Any) -> None:
@@ -316,10 +329,12 @@ class ItermKeyboardController:
         # State 1: Normal -> detect `Ctrl+b` prefix when `^B:ON`.
         if not self._nav.prefix_pending and not self._nav.active:
             if self._nav.prefix_enabled and ctrl and not alt and not shift and key.lower() == "b":
-                acquired = await self._ensure_modal_filter()
-                if not acquired:
-                    return
                 self._nav.enter_prefix()
+                acquired = await self.sync_filter_state()
+                if not acquired:
+                    self._nav.cancel_prefix()
+                    await self.sync_filter_state()
+                    return
                 logger.info("Entered Ctrl+b prefix pending state")
                 await self._broadcast_state()
             return
@@ -330,7 +345,7 @@ class ItermKeyboardController:
 
             # `Ctrl+b Ctrl+b` -> forward literal Ctrl+b (\x02) to the active terminal pane.
             if ctrl and not shift and not alt and key.lower() == "b":
-                await self._release_modal_filter()
+                await self.sync_filter_state()
                 await self._broadcast_state()
                 await self._send_literal_ctrl_b()
                 return
@@ -342,7 +357,7 @@ class ItermKeyboardController:
                 try:
                     await self._bridge.create_window_in_current_session()
                 finally:
-                    await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
+                    await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
                     await self._refresh_state()
                 return
 
@@ -362,13 +377,13 @@ class ItermKeyboardController:
                     try:
                         await self._bridge.jump_next_attention()
                     finally:
-                        await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
+                        await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
                         await self._refresh_state()
                     return
 
             # Escape or any unrecognized key: cancel cleanly WITHOUT injecting characters into PTY.
             logger.info("Cancelled Ctrl+b prefix on key=%r", key)
-            await self._release_modal_filter()
+            await self.sync_filter_state()
             await self._broadcast_state()
             return
 
@@ -381,24 +396,21 @@ class ItermKeyboardController:
                 try:
                     await self._bridge.activate_target(**outcome.target)
                 finally:
-                    await self._release_modal_filter(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
+                    await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
                     await self._refresh_state()
             elif outcome.kind == "cancel":
                 logger.info("choose-tree cancelled via key=%r", key)
-                await self._release_modal_filter()
+                await self.sync_filter_state()
                 await self._broadcast_state()
             elif outcome.kind == "render":
                 await self._broadcast_state()
 
     async def run(self) -> None:
-        """Register RPCs and run keyboard filter/monitor tasks until cancelled."""
+        """Register RPCs, install initial resting filter, and monitor keystrokes."""
         await self.register_rpcs()
-        prefix_task = asyncio.create_task(self._prefix_filter_loop())
-        monitor_task = asyncio.create_task(self._monitor_loop())
+        await self.sync_filter_state()
         try:
-            await asyncio.gather(prefix_task, monitor_task)
+            await self._monitor_loop()
         finally:
-            for task in (prefix_task, monitor_task):
-                task.cancel()
-            await asyncio.gather(prefix_task, monitor_task, return_exceptions=True)
-            await self._release_modal_filter()
+            async with self._filter_lock:
+                await self._set_filter_mode_unlocked("none")
