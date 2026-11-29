@@ -913,7 +913,8 @@
               : snapshot.source === "local-cli"
                 ? "local · click to -CC"
                 : "idle";
-          statusText.textContent = `${snapshot.total_sessions} sess · ${srcLabel}`;
+          const verLabel = snapshot.version ? ` · v${snapshot.version}` : "";
+          statusText.textContent = `${snapshot.total_sessions} sess · ${srcLabel}${verLabel}`;
         }
 
         container.innerHTML = "";

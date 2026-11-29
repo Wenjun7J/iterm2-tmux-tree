@@ -241,6 +241,12 @@ If you prefer custom iTerm2 Key Bindings (**Settings → Keys → Key Bindings**
 
 ## Troubleshooting & Logs
 
+To restart the running iTerm2 AutoLaunch daemon cleanly after updating code:
+
+```bash
+./restart.sh
+```
+
 The daemon writes rotating runtime logs (all actions, session affinity pinning, stray tab consolidation, and errors) to:
 
 ```bash
