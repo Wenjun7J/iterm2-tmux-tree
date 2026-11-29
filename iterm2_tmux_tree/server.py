@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
@@ -25,9 +26,13 @@ class TreeHttpServer:
         html_path: Path,
         action_handler: ActionHandler,
         initial_payload: Optional[Dict[str, Any]] = None,
+        notification_handler: Optional[ActionHandler] = None,
+        notification_token: Optional[str] = None,
     ) -> None:
         self._html_path = html_path
         self._action_handler = action_handler
+        self._notification_handler = notification_handler
+        self._notification_token = notification_token
         self._state: Dict[str, Any] = initial_payload or {
             "source": "none",
             "connection_ids": [],
@@ -131,6 +136,9 @@ class TreeHttpServer:
             if method == "POST" and path == "/api/action":
                 await self._serve_action(writer, headers, body)
                 return
+            if method == "POST" and path == "/api/notification" and self._notification_handler:
+                await self._serve_notification(writer, headers, body)
+                return
             if method == "OPTIONS":
                 await self._send_raw(writer, HTTPStatus.NO_CONTENT, b"", "text/plain; charset=utf-8")
                 return
@@ -229,6 +237,22 @@ class TreeHttpServer:
         result = await self._action_handler(payload)
         status = HTTPStatus.OK if result.get("ok", True) else HTTPStatus.BAD_REQUEST
         await self._send_json(writer, status, result)
+
+    async def _serve_notification(self, writer, headers, body) -> None:
+        expected = "Bearer " + (self._notification_token or "")
+        if not self._notification_token or not secrets.compare_digest(headers.get("authorization", ""), expected):
+            await self._send_json(writer, HTTPStatus.FORBIDDEN, {"ok": False})
+            return
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected object")
+        except ValueError:
+            await self._send_json(writer, HTTPStatus.BAD_REQUEST,
+                                  {"handled": True, "ok": False, "error": "Invalid notification request."})
+            return
+        result = await self._notification_handler(payload)
+        await self._send_json(writer, HTTPStatus.OK, result)
 
     async def _serve_sse(self, writer: asyncio.StreamWriter) -> None:
         headers = (

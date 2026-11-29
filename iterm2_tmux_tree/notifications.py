@@ -18,6 +18,13 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
+if __package__:
+    from .notification_ipc import open_in_tree, server_id_args, valid_server_id
+else:
+    # The compatibility entrypoint is a symlink in ~/.config/tmux.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from notification_ipc import open_in_tree, server_id_args, valid_server_id
+
 LOG = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "iterm2-tmux-tree/agent-notify.log"
 LOG_LIMIT = 64 * 1024
 # Generic bells from one window within this many seconds produce one message.
@@ -99,6 +106,12 @@ class Tmux:
         output = self.run("list-clients", "-F", "#{client_name}\t#{window_id}\t#{pane_id}")
         return [line.split("\t", 2) for line in output.splitlines()]
 
+    def server_id(self):
+        identity = self.run(*server_id_args()).strip()
+        if not valid_server_id(identity):
+            raise RuntimeError("Invalid tmux server identity")
+        return identity
+
     def window_title(self, window_id):
         # A bell identifies a window, not its emitting pane. Use the agent's
         # pane title only for a single-pane window; otherwise use the window name.
@@ -156,7 +169,7 @@ class Tmux:
             return
         window_id, tty = self.run("display-message", "-p", "-t", pane,
                                   "#{window_id}\t#{pane_tty}").split("\t", 1)
-        event = {"thread": thread_id, "turn": turn_id, "title": codex_title(home, thread_id)}
+        event = {"thread": thread_id, "turn": turn_id, "title": codex_title(home, thread_id), "pane": pane}
         # Writing to the pane's PTY is terminal output, not keyboard input.
         # tmux then owns the bell flag and clears it on visiting the window.
         if not tty.startswith("/dev/"):
@@ -216,7 +229,8 @@ class Tmux:
                 added = group not in groups
                 if added:
                     self.set_groups(window_id, groups + [group])
-                if not desktop_notification(self, heading, body, window_id, group) and added:
+                if not desktop_notification(self, heading, body, window_id, group,
+                                            pane_id=event.get("pane") if event else None) and added:
                     self.set_groups(window_id, groups)
 
     def set_groups(self, window_id, groups):
@@ -236,7 +250,16 @@ class Tmux:
             if groups:
                 self.set_groups(window_id, [])
 
-    def open_window(self, window_id):
+    def open_window(self, window_id, *, pane_id=None, expected_server_id=None):
+        identity = self.server_id()
+        if expected_server_id and identity != expected_server_id:
+            log_line(f"open {window_id}: notification belongs to a previous tmux server")
+            return
+        result = open_in_tree(identity, window_id, pane_id)
+        if result is not None:
+            if not result.get("ok"):
+                log_line(f"open {window_id}: {result.get('error', 'Tree activation failed')}")
+            return
         terminal = self.run("show-options", "-gqv", "@agent_notify_terminal")
         matches = [w for w in self.windows() if w["window_id"] == window_id]
         if not matches:
@@ -256,10 +279,17 @@ class Tmux:
         session = current if current in sessions else sessions[0]
         target = f"{session}:{window_id}"
         self.run("switch-client", "-c", client, "-t", target, ";", "select-window", "-t", target)
+        if pane_id and re.fullmatch(r"%\d+", pane_id):
+            actual_window = self.run("display-message", "-p", "-t", pane_id, "#{window_id}")
+            if actual_window == window_id:
+                self.run("select-pane", "-t", pane_id)
         locations = self.run("list-clients", "-F", "#{client_name}\t#{session_id}:#{window_id}")
         if f"{client}\t{target}" not in locations.splitlines():
             log_line(f"open {window_id}: {client} did not reach {target}")
+            return
         focus_terminal(terminal, tty)
+        # Also handles a repeated click on the already-selected window: no change hook fires.
+        self.seen(window_id)
         self.refresh_status(row[3] for row in clients)
 
 
@@ -328,9 +358,12 @@ def remove_notifications_before(cutoff):
         return removed
 
 
-def desktop_notification(tmux, places, body, window_id, group):
-    click = shlex.join([sys.executable, str(Path(__file__).resolve()),
-                        "--socket", tmux.socket, "open", window_id])
+def desktop_notification(tmux, places, body, window_id, group, *, pane_id=None):
+    command = [sys.executable, str(Path(__file__).resolve()),
+               "--socket", tmux.socket, "--server-id", tmux.server_id()]
+    if pane_id and re.fullmatch(r"%\d+", pane_id):
+        command.extend(["--pane", pane_id])
+    click = shlex.join([*command, "open", window_id])
     # A Script Editor fallback cannot route clicks or withdraw expired items.
     # Native tmux messages and unread flags have already been delivered.
     try:
@@ -350,6 +383,8 @@ def main():
     parser.add_argument("--socket", default=os.environ.get("TMUX", "").rsplit(",", 2)[0])
     parser.add_argument("--codex-home", type=Path,
                         default=Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))))
+    parser.add_argument("--server-id", help="Server generation recorded when the banner was sent")
+    parser.add_argument("--pane", help="Originating tmux pane, when supplied by the completion callback")
     parser.add_argument("action", choices=("bell", "next", "list", "codex", "open", "seen", "expire"))
     parser.add_argument("target", help="Window/client id, Codex notification JSON, or expiry sweep interval in minutes")
     args = parser.parse_args()
@@ -377,7 +412,7 @@ def main():
         tmux.bell(args.target)
         return
     if args.action == "open":
-        tmux.open_window(args.target)
+        tmux.open_window(args.target, pane_id=args.pane, expected_server_id=args.server_id)
         return
     if args.action == "seen":
         tmux.seen(args.target)

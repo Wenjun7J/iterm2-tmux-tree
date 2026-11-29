@@ -7,10 +7,11 @@ import logging
 import shlex
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .local_tmux import query_local_tmux_lines, run_local_tmux
 from .models import NodeStatus, SessionNode, TreeSnapshot
+from .notification_ipc import SERVER_ID_OPTION, server_id_args, valid_server_id
 from .parser import (
     LIST_PANES_FORMAT,
     SEP,
@@ -203,7 +204,7 @@ class TmuxTreeBridge:
     async def _query_connection_identity(self, tmux_conn: Any) -> Tuple[str, Optional[str], str]:
         """Return `(server_key, attached_session_id, client_name)` for a `TmuxConnection`."""
         conn_id = getattr(tmux_conn, "connection_id", "") or ""
-        fmt = SEP.join(("#{pid}", "#{socket_path}", "#{session_id}", "#{client_name}"))
+        fmt = SEP.join(("#{pid}", "#{socket_path}", "#{session_id}", "#{client_name}", "#{" + SERVER_ID_OPTION + "}"))
         try:
             raw = await tmux_conn.async_send_command(f"display-message -p '{fmt}'")
         except Exception:
@@ -215,6 +216,8 @@ class TmuxTreeBridge:
             return (f"conn:{conn_id}", None, "")
         server_pid, socket_path, raw_sess, client_name = (p.strip() for p in parts[:4])
         server_key = f"{server_pid}:{socket_path}" if (server_pid or socket_path) else f"conn:{conn_id}"
+        if len(parts) >= 5 and valid_server_id(parts[4].strip()):
+            server_key = parts[4].strip()
         sess_id = normalize_session_id(raw_sess)
         self._conn_meta_cache[conn_id] = (server_key, sess_id or "", client_name)
         return (server_key, sess_id, client_name)
@@ -339,6 +342,7 @@ class TmuxTreeBridge:
             for conn in conns:
                 if getattr(conn, "connection_id", None) == connection_id:
                     return conn
+            return None
         return conns[0]
 
     async def _set_window_visible(self, tmux_conn: Any, window_id: str, visible: bool) -> None:
@@ -638,6 +642,50 @@ class TmuxTreeBridge:
                 logger.warning("Failed to auto-hide tmux window %s: %s", other_win, exc)
         return hidden
 
+    async def activate_notification(
+        self, *, server_id: str, window_id: str, pane_id: Optional[str] = None,
+        before_activate: Optional[Callable[[], Awaitable[None]]] = None,
+    ) -> Dict[str, Any]:
+        """Resolve a banner within its exact server generation, then use native navigation."""
+        norm_win = normalize_window_id(window_id)
+        norm_pane = normalize_pane_id(pane_id)
+        if not valid_server_id(server_id) or not norm_win or (pane_id is not None and not norm_pane):
+            return {"handled": True, "ok": False, "error": "Invalid notification target."}
+        async with self._activate_lock:
+            matches = []
+            for conn in await self._get_tmux_connections():
+                try:
+                    identity = (await conn.async_send_command(" ".join(server_id_args()))).strip()
+                except Exception:
+                    continue
+                if identity == server_id:
+                    matches.append(conn)
+            if not matches:
+                return {"handled": False, "ok": False}
+
+            raw = await matches[0].async_send_command(f"list-panes -a -F '{LIST_PANES_FORMAT}'")
+            snapshot = build_tree_snapshot((raw or "").splitlines(), source="tmux-cc")
+            targets = [(sess, win) for sess in snapshot.sessions for win in sess.windows
+                       if win.window_id == norm_win]
+            if not targets or (norm_pane and not any(p.pane_id == norm_pane for p in targets[0][1].panes)):
+                return {"handled": True, "ok": False, "error": "Notification window or pane no longer exists."}
+            selected_conn = matches[0]
+            selected_session = targets[0][0]
+            # Linked windows stay in the attached session when possible.
+            for conn in matches:
+                _, attached, _ = await self._query_connection_identity(conn)
+                target = next((sess for sess, _ in targets if sess.session_id == attached), None)
+                if target is not None:
+                    selected_conn, selected_session = conn, target
+                    break
+            if before_activate:
+                await before_activate()
+            result = await self._activate_target_unlocked(
+                connection_id=selected_conn.connection_id, session_id=selected_session.session_id,
+                window_id=norm_win, pane_id=norm_pane, expected_server_id=server_id,
+            )
+            return {"handled": True, **result}
+
     async def activate_target(
         self,
         *,
@@ -662,6 +710,7 @@ class TmuxTreeBridge:
         session_id: Optional[str] = None,
         window_id: Optional[str] = None,
         pane_id: Optional[str] = None,
+        expected_server_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Focus a tmux session, window, or specific split pane natively inside iTerm2."""
         norm_sess = normalize_session_id(session_id) or session_id
@@ -686,6 +735,8 @@ class TmuxTreeBridge:
 
         tmux_conns = await self._get_tmux_connections()
         if not tmux_conns:
+            if connection_id is not None:
+                return {"ok": False, "error": "Target tmux connection is no longer available."}
             if norm_sess and norm_win is None:
                 norm_win = await self._resolve_session_active_window(norm_sess, tmux_conn=None)
             return await self._bootstrap_local_attach(
@@ -698,6 +749,8 @@ class TmuxTreeBridge:
         client_name_for_conn: str = ""
 
         for conn in tmux_conns:
+            if connection_id and getattr(conn, "connection_id", None) != connection_id:
+                continue
             _srv, attached_sess, client_name = await self._query_connection_identity(conn)
             if norm_sess and attached_sess == norm_sess:
                 target_conn = conn
@@ -714,6 +767,11 @@ class TmuxTreeBridge:
 
         if target_conn is None:
             return {"ok": False, "error": "No active tmux -CC connection available."}
+
+        if expected_server_id is not None:
+            current = (await target_conn.async_send_command(" ".join(server_id_args()))).strip()
+            if current != expected_server_id:
+                return {"ok": False, "error": "Tmux server changed before activation."}
 
         conn_id = getattr(target_conn, "connection_id", None)
         if norm_sess and norm_win is None:
@@ -820,29 +878,57 @@ class TmuxTreeBridge:
         norm_pane: Optional[str],
     ) -> None:
         """Activate native iTerm2 tab/pane and clear bell/unread state in tmux."""
+        if norm_win and tab is None:
+            raise RuntimeError("Target native tab did not become visible; acknowledgement skipped.")
+        if tab is not None and not (getattr(tab, "sessions", []) or []):
+            raise RuntimeError("Target tab has no terminal panes yet; acknowledgement skipped.")
+        if norm_pane and session is None and tab is not None:
+            panes = list(getattr(tab, "sessions", []) or [])
+            if len(panes) != 1:
+                raise RuntimeError("Target native pane did not become available; acknowledgement skipped.")
+            session = panes[0]
         if session is None and tab is not None:
             session = getattr(tab, "current_session", None)
 
         if session is not None:
+            if tab is not None and session not in (getattr(tab, "sessions", []) or []):
+                raise RuntimeError("Target pane moved to another window; acknowledgement skipped.")
+            if norm_pane:
+                try:
+                    actual_pane = normalize_pane_id(await session.async_get_variable("tmuxWindowPane"))
+                except Exception:
+                    actual_pane = None  # The native pane variable can lag behind tab creation.
+                if actual_pane and actual_pane != norm_pane:
+                    raise RuntimeError("Target native pane changed; acknowledgement skipped.")
             await session.async_activate(select_tab=True, order_window_front=True)
         elif tab is not None:
             await tab.async_activate(order_window_front=True)
-
-        if norm_pane:
-            self._unread_panes.discard((conn_id, norm_pane))
-            self._unread_panes.discard((None, norm_pane))
+        else:
+            raise RuntimeError("No native target to activate; acknowledgement skipped.")
 
         # Sync tmux active window/pane so `window_bell_flag` and hooks acknowledge cleanly.
         if norm_win:
+            await tmux_conn.async_send_command(f"select-window -t {norm_win}")
+        if norm_pane:
+            await tmux_conn.async_send_command(f"select-pane -t {norm_pane}")
+
+        # Selecting an already-current window need not emit a change hook. Use the
+        # same idempotent acknowledgement handler explicitly, on the target server.
+        if norm_win:
+            groups = await tmux_conn.async_send_command(f"show-options -wqv -t {norm_win} @agent_notify_groups")
+            if groups and groups.strip() not in ("", "[]"):
+                command = ('python3 "$HOME/.config/tmux/agent-notify.py" '
+                           f'--socket #{{q:socket_path}} seen {norm_win}')
+                await tmux_conn.async_send_command("run-shell " + quote_tmux_arg(command))
+
+        if norm_pane is None and session is not None:
             try:
-                await tmux_conn.async_send_command(f"select-window -t {norm_win}")
+                norm_pane = normalize_pane_id(await session.async_get_variable("tmuxWindowPane"))
             except Exception:
                 pass
         if norm_pane:
-            try:
-                await tmux_conn.async_send_command(f"select-pane -t {norm_pane}")
-            except Exception:
-                pass
+            self._unread_panes.discard((conn_id, norm_pane))
+            self._unread_panes.discard((None, norm_pane))
 
     async def _bootstrap_local_attach(
         self,

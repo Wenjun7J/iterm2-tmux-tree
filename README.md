@@ -168,8 +168,9 @@ unread state and banners remain compatible with the sidebar.
 - `terminal-notifier` sends silent macOS banners. Visiting a window withdraws its banner
   groups; expiry runs every ten minutes and removes notices before they exceed 24 hours.
   If `terminal-notifier` is unavailable, tmux unread flags and sidebar ATTN still work.
-- Notification clicks retain the previous tmux/AppleScript fallback. Routing clicks through
-  Tree's native activation API is a separate migration step.
+- Notification clicks first use Tree's native activation API, including hidden-window reveal,
+  session switching and the originating pane when the callback supplied it. If Tree is not
+  running or has no connection to that server, the previous tmux/AppleScript fallback remains.
 
 Install notifications independently with:
 
@@ -201,6 +202,41 @@ send test notifications. Errors are logged to `~/.local/state/iterm2-tmux-tree/a
 Avoid rerunning the older `agent-dev` installer after migration, as it can reclaim the legacy
 symlinks; this project's installer can reapply ownership.
 
+### Notification Clicks and Read Acknowledgements
+
+The daemon publishes its current localhost port and a private capability token in
+`~/.local/state/iterm2-tmux-tree/notification-endpoint.json` (mode `0600`, respecting
+`XDG_STATE_HOME`). This also supports an ephemeral HTTP port when the default port is busy.
+Notification clicks use the authenticated `/api/notification` endpoint; the token is not
+included in the sidebar snapshot or command logs.
+
+Each tmux server gets an in-memory `@iterm2_tmux_tree_server_id` UUID, set atomically only
+when absent. Banners record that server generation along with their window and optional pane.
+Tree matches the UUID before navigating and rechecks it before activation, so local/SSH
+servers with the same `$0`, `@7`, `%7`, PID or socket path cannot be confused. A banner from
+a restarted server is rejected instead of opening a reused window ID. Do not copy this
+runtime option into persistent tmux configuration.
+
+Sidebar clicks, keyboard navigation and desktop-notification clicks share the bridge's native
+activation/acknowledgement path. After a native target is available and activated, Tree syncs
+tmux selection and explicitly calls the migrated `seen` handler through that connection.
+This withdraws banner groups even when the target window was already selected and no tmux
+change hook fires. The handler is idempotent with the existing hooks; the daemon then refreshes
+the sidebar. Failed target materialization skips Tree's explicit acknowledgement; native tmux
+window/session-change hooks retain their existing acknowledgement behavior.
+
+Acknowledgement retains the existing window-level semantics. Pane IDs improve terminal-pane
+selection; they do not select Codex's internal conversation tabs. Remote servers with notification
+groups need the compatible `~/.config/tmux/agent-notify.py` handler installed there as well.
+If a sent Tree request times out, the click does not additionally execute legacy navigation,
+because the first request may still finish. Failures are logged; an unread notification can
+be clicked again to retry.
+
+Restart the Tree script once after upgrading to enable the endpoint. Already-running agents
+pick up the new notification handler on their next callback without a restart. Older banners
+that invoke this project's handler still work, but only newly emitted banners carry the server
+generation and originating pane metadata.
+
 ## Architecture
 
 ```text
@@ -212,6 +248,7 @@ iterm2_tmux_tree/
 ├── codex_title.py           Native Codex title configuration, profile install/uninstall
 ├── notifications.py         Completion/BEL callbacks, desktop banners, seen/expiry handling
 ├── notification_setup.py    Notification profiles, compatibility links and LaunchAgent
+├── notification_ipc.py      Private click handoff, daemon discovery and server identity
 ├── focus-iterm.applescript  Existing notification-click fallback
 ├── nav.py                   Pure-Python `choose-tree` cursor, collapse, filter, and `0-9` state machine
 ├── keyboard.py              iTerm2 KeystrokeMonitor/KeystrokeFilter + `@iterm2.RPC` handlers

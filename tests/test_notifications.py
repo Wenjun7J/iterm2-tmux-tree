@@ -248,6 +248,8 @@ class Notifications(unittest.TestCase):
             f"spec = importlib.util.spec_from_file_location('bridge', {notify.__file__!r})\n"
             "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
             f"m.NOTIFIER = {str(notifier)!r}\n"
+            f"m.__file__ = {str(driver)!r}\n"
+            "m.open_in_tree = lambda *args: None\n"
             "m.main()\n"
         )
         command = shlex.join([sys.executable, str(driver), "--socket", str(self.socket), "bell", window])
@@ -287,6 +289,9 @@ class Notifications(unittest.TestCase):
         self.wait_until(lambda: len(notices()) >= 2)
         time.sleep(0.2)
         self.assertEqual(len(notices()), 2)
+        commands = [shlex.split(row[3]) for row in notices()]
+        self.assertEqual(len({cmd[cmd.index("--server-id") + 1] for cmd in commands}), 1)
+        self.assertTrue(all(cmd[cmd.index("--pane") + 1] == pane for cmd in commands))
         self.assertEqual({line[0].split(" · ")[-1] for line in notices()},
                          {"校验结果 #{session_name}", "生成报告"})
         self.assertTrue(all("linked:1" in line[0] and "work:" in line[0] for line in notices()))

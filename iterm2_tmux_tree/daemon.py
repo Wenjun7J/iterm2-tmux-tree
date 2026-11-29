@@ -15,6 +15,7 @@ from . import __version__
 from .bridge import TmuxTreeBridge
 from .keyboard import ItermKeyboardController
 from .models import TreeSnapshot
+from .notification_ipc import new_token, publish_endpoint, remove_endpoint
 from .nav import TreeNavController
 from .server import TreeHttpServer
 
@@ -256,12 +257,36 @@ async def run_daemon(connection: Any) -> None:
 
     await _ensure_iterm2_tmux_preferences(connection)
 
+    async def handle_notification(payload: Dict[str, Any]) -> Dict[str, Any]:
+        async def before_activate() -> None:
+            nav.close_nav()
+            await keyboard.sync_filter_state()
+        try:
+            result = await bridge.activate_notification(
+                server_id=payload.get("server_id"),
+                window_id=payload.get("window_id"),
+                pane_id=payload.get("pane_id"),
+                before_activate=before_activate,
+            )
+        except Exception as exc:
+            logger.exception("Notification activation failed")
+            result = {"handled": True, "ok": False, "error": str(exc)}
+        if result.get("handled"):
+            try:
+                await sync_now(force_broadcast=True)
+            except Exception:
+                refresh_event.set()
+        return result
+
     html_path = Path(__file__).resolve().parent / "web" / "index.html"
-    server = TreeHttpServer(html_path=html_path, action_handler=handle_action)
+    notification_token = new_token()
+    server = TreeHttpServer(html_path=html_path, action_handler=handle_action,
+                            notification_handler=handle_notification, notification_token=notification_token)
     await server.start(port=DEFAULT_PORT, fallback_ephemeral=True)
     logger.info("Daemon v%s started HTTP server at %s", __version__, server.url)
 
     try:
+        publish_endpoint(server.port, notification_token)
         # Initial snapshot before exposing the WebView.
         try:
             await sync_now(force_broadcast=False)
@@ -312,6 +337,7 @@ async def run_daemon(connection: Any) -> None:
                 task.cancel()
             await asyncio.gather(poll_task, focus_task, keyboard_task, return_exceptions=True)
     finally:
+        remove_endpoint(notification_token)
         await server.stop()
 
 
