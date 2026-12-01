@@ -51,6 +51,7 @@ class WindowNode:
     bell_flag: bool = False
     activity_flag: bool = False
     notify_at: float = 0.0
+    notify_unread: bool = False
     status: str = NodeStatus.IDLE.value
     working_count: int = 0
     attention_count: int = 0

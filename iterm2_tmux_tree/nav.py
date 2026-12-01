@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any, Dict, List, Optional, Set
 
 from .models import PaneNode, SessionNode, TreeSnapshot, WindowNode
@@ -53,7 +54,7 @@ class NavItem:
 class NavOutcome:
     """Result returned after handling a keyboard navigation keystroke."""
 
-    kind: str  # "noop" | "render" | "activate" | "cancel" | "rename"
+    kind: str  # "noop" | "render" | "activate" | "cancel" | "rename" | "next_attention"
     target: Optional[Dict[str, Optional[str]]] = None
 
 
@@ -75,8 +76,26 @@ class TreeNavController:
         self.collapsed_keys: Set[str] = set()
         self.filter_active: bool = False
         self.filter_query: str = ""
+        self._flash_message: str = ""
+        self._flash_until: float = 0.0
+
+    def set_flash(self, message: str, duration: float = 2.5) -> None:
+        self._flash_message = message
+        self._flash_until = time.monotonic() + duration
+
+    def clear_flash(self) -> None:
+        self._flash_message = ""
+        self._flash_until = 0.0
+
+    def get_flash_message(self) -> str:
+        if self._flash_message and time.monotonic() < self._flash_until:
+            return self._flash_message
+        self._flash_message = ""
+        self._flash_until = 0.0
+        return ""
 
     def enter_prefix(self) -> None:
+        self.clear_flash()
         self.prefix_pending = True
 
     def cancel_prefix(self) -> None:
@@ -107,6 +126,7 @@ class TreeNavController:
 
     def open_nav(self, snapshot: TreeSnapshot, mode: str = "windows") -> None:
         """Enter modal keyboard `choose-tree` navigation (`w`, `s`, or `A`)."""
+        self.clear_flash()
         self.prefix_pending = False
         self.active = True
         self.filter_active = False
@@ -332,6 +352,18 @@ class TreeNavController:
             new_items = self.build_visible_items(snapshot)
             self._ensure_cursor(new_items)
             return NavOutcome("render")
+        if not ctrl and key == "a":
+            self.close_nav()
+            return NavOutcome("next_attention")
+        if not ctrl and key == "A":
+            if any(s.attention_count > 0 for s in snapshot.sessions):
+                self.set_view_mode(snapshot, "attention")
+                new_items = self.build_visible_items(snapshot)
+                self._ensure_cursor(new_items)
+                return NavOutcome("render")
+            self.close_nav()
+            self.set_flash("No windows need attention")
+            return NavOutcome("cancel")
 
         if not items or cur_idx < 0:
             return NavOutcome("noop")
@@ -446,5 +478,6 @@ class TreeNavController:
             "collapsed_keys": sorted(self.collapsed_keys),
             "filter_active": self.filter_active,
             "filter_query": self.filter_query,
+            "flash_message": self.get_flash_message(),
             "shortcuts": shortcuts,
         }

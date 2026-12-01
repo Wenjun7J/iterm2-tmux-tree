@@ -1228,17 +1228,25 @@ class TmuxTreeBridge:
     async def jump_next_attention(self) -> Dict[str, Any]:
         """Jump to the longest-waiting window/pane that currently needs attention."""
         snapshot = await self.collect_snapshot()
-        candidates: List[Tuple[float, int, int, Optional[str], str, str, Optional[str]]] = []
+        candidates: List[Tuple[int, float, int, int, Optional[str], str, str, Optional[str]]] = []
 
         for s_idx, sess in enumerate(snapshot.sessions):
             for w_idx, win in enumerate(sess.windows):
                 if win.attention_count <= 0:
                     continue
-                target_pane_id: Optional[str] = None
-                for pane in win.panes:
-                    if pane.status == NodeStatus.ATTENTION.value:
-                        target_pane_id = pane.pane_id
-                        break
+                target_pane_id: Optional[str] = next(
+                    (
+                        pane.pane_id
+                        for pane in win.panes
+                        if pane.status == NodeStatus.ATTENTION.value and not pane.iterm_focused
+                    ),
+                    None,
+                )
+                if target_pane_id is None:
+                    for pane in win.panes:
+                        if pane.status == NodeStatus.ATTENTION.value:
+                            target_pane_id = pane.pane_id
+                            break
                 if target_pane_id is None:
                     active_panes = [p for p in win.panes if p.tmux_active]
                     if active_panes:
@@ -1246,16 +1254,42 @@ class TmuxTreeBridge:
                     elif win.panes:
                         target_pane_id = win.panes[0].pane_id
 
-                sort_ts = win.notify_at if win.notify_at > 0 else float("inf")
+                is_focused_win = any(pane.iterm_focused for pane in win.panes)
+                has_unfocused_attn_pane = any(
+                    pane.status == NodeStatus.ATTENTION.value and not pane.iterm_focused
+                    for pane in win.panes
+                )
+                already_on_target = is_focused_win and not has_unfocused_attn_pane
+                focus_rank = 1 if already_on_target else 0
+
+                has_unread_bell = (
+                    win.bell_flag
+                    or win.notify_unread
+                    or any(pane.status_reason == "unread bell" for pane in win.panes)
+                )
+                sort_ts = (
+                    win.notify_at
+                    if (has_unread_bell and win.notify_at > 0)
+                    else float("inf")
+                )
                 candidates.append(
-                    (sort_ts, s_idx, w_idx, sess.connection_id, sess.session_id, win.window_id, target_pane_id)
+                    (
+                        focus_rank,
+                        sort_ts,
+                        s_idx,
+                        w_idx,
+                        sess.connection_id,
+                        sess.session_id,
+                        win.window_id,
+                        target_pane_id,
+                    )
                 )
 
         if not candidates:
             return {"ok": False, "error": "No sessions currently need attention."}
 
-        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        _, _, _, conn_id, sess_id, win_id, pane_id = candidates[0]
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        _, _, _, _, conn_id, sess_id, win_id, pane_id = candidates[0]
         return await self.activate_target(
             connection_id=conn_id,
             session_id=sess_id,

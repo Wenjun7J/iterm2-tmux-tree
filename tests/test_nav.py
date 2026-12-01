@@ -258,6 +258,37 @@ class TestNavController(unittest.TestCase):
         self.assertEqual(nav.filter_query, ",")
         self.assertTrue(nav.active)
 
+    def test_a_and_shift_a_inside_choose_tree(self) -> None:
+        snap = _make_sample_snapshot()
+        nav = TreeNavController()
+
+        # Pressing `a` inside choose-tree closes nav and requests `next_attention`.
+        nav.open_nav(snap, "windows")
+        outcome = nav.handle_nav_key(snap, "a")
+        self.assertEqual(outcome.kind, "next_attention")
+        self.assertFalse(nav.active)
+
+        # Pressing `A` with pending attention switches to attention view mode.
+        nav.open_nav(snap, "windows")
+        outcome = nav.handle_nav_key(snap, "A")
+        self.assertEqual(outcome.kind, "render")
+        self.assertEqual(nav.mode, "attention")
+        self.assertTrue(nav.active)
+
+        # Pressing `A` when no windows need attention closes nav and flashes a notice.
+        quiet_snap = TreeSnapshot(
+            source="tmux-cc",
+            total_sessions=1,
+            sessions=[snap.sessions[0]],
+        )
+        quiet_snap.sessions[0].attention_count = 0
+        nav.open_nav(quiet_snap, "windows")
+        outcome = nav.handle_nav_key(quiet_snap, "A")
+        self.assertEqual(outcome.kind, "cancel")
+        self.assertFalse(nav.active)
+        self.assertEqual(nav.get_flash_message(), "No windows need attention")
+        self.assertEqual(nav.to_dict(quiet_snap)["flash_message"], "No windows need attention")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,7 @@ class _FakeBridge:
         self.events = events
         self.activated: List[Dict[str, Any]] = []
         self.renamed: List[Dict[str, Any]] = []
+        self.next_attention_ok: bool = True
 
     async def activate_target(self, **kwargs: Any) -> Dict[str, Any]:
         self.events.append("activate_target")
@@ -206,7 +207,9 @@ class _FakeBridge:
 
     async def jump_next_attention(self) -> Dict[str, Any]:
         self.events.append("jump_next_attention")
-        return {"ok": True}
+        if self.next_attention_ok:
+            return {"ok": True}
+        return {"ok": False, "error": "No sessions currently need attention."}
 
     async def create_window_in_current_session(self, *, name: str | None = None) -> Dict[str, Any]:
         self.events.append("create_window_in_current_session")
@@ -707,6 +710,66 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+        self.assertEqual(active_sess.sent_texts, [])
+
+    async def test_ctrl_b_a_and_shift_a_flash_notice_without_modal_trap_when_no_attention(
+        self,
+    ) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        bridge = _FakeBridge(events)
+        bridge.next_attention_ok = False
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append(f"broadcast(active={nav.active},flash={nav.get_flash_message()})")
+
+        async def _refresh() -> None:
+            events.append(f"refresh(active={nav.active},flash={nav.get_flash_message()})")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_refresh,
+        )
+        await ctrl.sync_filter_state()
+        ctrl_b = _FakeKeystroke(
+            "\x02",
+            keycode=_Keycode.ANSI_B,
+            modifiers=[_Modifier.CONTROL],
+            characters_ignoring_modifiers="b",
+        )
+
+        # 1. `Ctrl+b a` with 0 ATTN windows flashes footer notice and restores resting filter.
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(_FakeKeystroke("a"))
+        self.assertFalse(nav.active)
+        self.assertFalse(nav.prefix_pending)
+        self.assertEqual(nav.get_flash_message(), "No windows need attention")
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+
+        # 2. `Ctrl+b A` with 0 ATTN windows flashes notice WITHOUT trapping keyboard in modal mode.
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(
+            _FakeKeystroke("A", modifiers=[_Modifier.SHIFT], characters_ignoring_modifiers="a")
+        )
+        self.assertFalse(nav.active)
+        self.assertFalse(nav.prefix_pending)
+        self.assertEqual(nav.get_flash_message(), "No windows need attention")
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
         self.assertEqual(fake_it.already_subscribed_count, 0)
         self.assertEqual(fake_it.max_concurrent_filters, 1)
         self.assertEqual(active_sess.sent_texts, [])

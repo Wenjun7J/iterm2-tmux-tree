@@ -493,6 +493,63 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t.tab_id for t in ssh_win.tabs], ["tab-ssh-10"])
         self.assertEqual([t.tab_id for t in local_win.tabs], ["tab-local-1"])
 
+    async def test_jump_next_attention_skips_focused_window_and_ignores_stale_notify_at(
+        self,
+    ) -> None:
+        panes_output = "\n".join(
+            [
+                # Focused window @1: live approval prompt `[?] agy` with a stale old notify_at=100.0
+                # (bell_flag=0, notify_groups="").
+                SEP.join(
+                    (
+                        "$0", "main", "1", "", "@1", "1", "agy", "1", "0", "0", "", "100.0",
+                        "%1", "1", "1", "101", "agy", "/Users/dev/app", "[?] agy",
+                    )
+                ),
+                # Unfocused window @2: newer unread bell at 500.0.
+                SEP.join(
+                    (
+                        "$0", "main", "1", "", "@2", "2", "codex-new", "0", "1", "0",
+                        '["agent-notify-2"]', "500.0",
+                        "%2", "1", "1", "102", "codex", "/Users/dev/app", "codex | Ready",
+                    )
+                ),
+                # Unfocused window @3: older unread bell at 300.0 (should win).
+                SEP.join(
+                    (
+                        "$0", "main", "1", "", "@3", "3", "codex-old", "0", "1", "0",
+                        '["agent-notify-3"]', "300.0",
+                        "%3", "1", "1", "103", "codex", "/Users/dev/app", "codex | Ready",
+                    )
+                ),
+            ]
+        )
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        s2 = FakeSession("iterm-2", {"tmuxWindowPane": 2, "bellCount": 0})
+        s3 = FakeSession("iterm-3", {"tmuxWindowPane": 3, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], s1)
+        t2 = FakeTab("tab-2", "local", "@2", [s2], s2)
+        t3 = FakeTab("tab-3", "local", "@3", [s3], s3)
+        win = FakeWindow([t1, t2, t3], current_tab=t1)
+        app = FakeApp([win])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=panes_output)
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        res = await bridge.jump_next_attention()
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(s3.activated_calls), 1)
+        self.assertEqual(len(s1.activated_calls), 0)
+        self.assertEqual(len(s2.activated_calls), 0)
+        self.assertIn("select-window -t @3", conn.commands)
+
+        # When only the currently focused window needs attention, fallback still activates it.
+        conn.panes_output = panes_output.splitlines()[0]
+        win.tabs[:] = [t1]
+        win.current_tab = t1
+        res2 = await bridge.jump_next_attention()
+        self.assertTrue(res2["ok"])
+        self.assertEqual(len(s1.activated_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

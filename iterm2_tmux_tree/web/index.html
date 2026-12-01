@@ -892,7 +892,10 @@
         prefixToggleBtn.classList.toggle("on", Boolean(nav.prefix_enabled));
 
         footer.classList.toggle("nav-mode", Boolean(nav.active));
-        footer.classList.toggle("prefix-mode", Boolean(!nav.active && nav.prefix_pending));
+        footer.classList.toggle(
+          "prefix-mode",
+          Boolean(!nav.active && (nav.prefix_pending || nav.flash_message))
+        );
 
         if (!snapshot) {
           statusText.textContent = "Connecting...";
@@ -906,6 +909,8 @@
             : "0-9 jump · j/k move · h/l fold · ,/$ ren · / filter · Enter · Esc";
         } else if (nav.prefix_pending) {
           statusText.textContent = "^B -> w win · s sess · c new · ,/$ ren · a/A attn · ^B";
+        } else if (nav.flash_message) {
+          statusText.textContent = nav.flash_message;
         } else {
           const srcLabel =
             snapshot.source === "tmux-cc"

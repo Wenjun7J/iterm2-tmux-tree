@@ -471,9 +471,27 @@ class ItermKeyboardController:
             host_window_id=host_window_id,
         )
 
+    async def trigger_next_attention(self) -> None:
+        """Jump to the oldest unread `ATTN` window, or flash footer notice when clear."""
+        self._nav.close_nav()
+        try:
+            res = await self._bridge.jump_next_attention()
+            if not res.get("ok"):
+                self._nav.set_flash("No windows need attention")
+        finally:
+            await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
+            await self._refresh_state()
+
     async def open_choose_tree(self, mode: str) -> None:
         """Activate modal filter first, then broadcast `choose-tree` navigation."""
         snap = await self._get_snapshot()
+        if mode == "attention" and not any(s.attention_count > 0 for s in snap.sessions):
+            logger.info("No attention windows available for choose-tree (mode=attention)")
+            self._nav.close_nav()
+            self._nav.set_flash("No windows need attention")
+            await self.sync_filter_state()
+            await self._broadcast_state()
+            return
         self._nav.open_nav(snap, mode)
         acquired = await self.sync_filter_state()
         if not acquired:
@@ -505,10 +523,7 @@ class ItermKeyboardController:
         @it.RPC
         async def tmux_tree_next_attention() -> None:
             logger.info("RPC invoked: tmux_tree_next_attention()")
-            self._nav.close_nav()
-            await self.sync_filter_state()
-            await self._bridge.jump_next_attention()
-            await self._refresh_state()
+            await self.trigger_next_attention()
 
         @it.RPC
         async def tmux_tree_new_window() -> None:
@@ -649,11 +664,8 @@ class ItermKeyboardController:
                     await self.open_choose_tree("attention")
                     return
                 if lower == "a" and not shift:
-                    try:
-                        await self._bridge.jump_next_attention()
-                    finally:
-                        await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
-                        await self._refresh_state()
+                    logger.info("Ctrl+b a: jumping to next attention window")
+                    await self.trigger_next_attention()
                     return
 
             # Escape or any unrecognized key: cancel cleanly WITHOUT injecting characters into PTY.
@@ -676,6 +688,9 @@ class ItermKeyboardController:
             elif outcome.kind == "rename" and outcome.target:
                 logger.info("choose-tree renaming target=%s via key=%r", outcome.target, key)
                 await self.prompt_rename_nav_target(snap, outcome.target)
+            elif outcome.kind == "next_attention":
+                logger.info("choose-tree jumping to next attention via key=%r", key)
+                await self.trigger_next_attention()
             elif outcome.kind == "cancel":
                 logger.info("choose-tree cancelled via key=%r", key)
                 await self.sync_filter_state()

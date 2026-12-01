@@ -390,12 +390,14 @@ def build_tree_snapshot(
                 bell_flag=bell_flag,
                 activity_flag=raw_window_activity.strip() == "1",
                 notify_at=parse_float(raw_notify_at),
+                notify_unread=notify_unread,
             )
             windows_by_key[win_key] = window_node
             window_notify_unread[win_key] = notify_unread
             session_node.windows.append(window_node)
         else:
             window_node.bell_flag = window_node.bell_flag or bell_flag
+            window_node.notify_unread = window_node.notify_unread or notify_unread
             window_notify_unread[win_key] = window_notify_unread[win_key] or notify_unread
 
         iterm_info = panes_map.get((sess_conn_id, pane_id)) or panes_map.get((None, pane_id))
