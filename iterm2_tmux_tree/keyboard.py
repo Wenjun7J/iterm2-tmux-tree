@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Awaitable, Callable, Optional, Tuple
+import time
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 from .bridge import TmuxTreeBridge
-from .models import TreeSnapshot
+from .models import SessionNode, TreeSnapshot, WindowNode
 from .nav import TreeNavController
+from .parser import normalize_window_id
 
 logger = logging.getLogger("iterm2_tmux_tree.keyboard")
 
@@ -113,6 +115,7 @@ class ItermKeyboardController:
         self._active_filter_mode: str = "none"  # "none" | "prefix" | "modal"
         self._ctrl_b_pattern_cache: Optional[Any] = None
         self._modal_pattern_cache: Optional[Any] = None
+        self._ignore_keystrokes_until: float = 0.0
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
     def _spawn_sync_filter(self) -> None:
@@ -224,6 +227,250 @@ class ItermKeyboardController:
         except Exception as exc:
             logger.debug("Could not forward literal Ctrl+b to active session: %s", exc)
 
+    async def _get_host_window_and_tab(
+        self,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Return `(host_window_id, tab_connection_id, normalized_tmux_window_id)`."""
+        try:
+            app = await self._iterm2.async_get_app(self._connection)
+            win = getattr(app, "current_terminal_window", None) or getattr(
+                app, "current_window", None
+            )
+            if win is None:
+                windows = getattr(app, "terminal_windows", None) or []
+                win = windows[0] if windows else None
+            host_window_id = getattr(win, "window_id", None) if win is not None else None
+            tab = getattr(win, "current_tab", None) if win is not None else None
+            tab_conn_id = getattr(tab, "tmux_connection_id", None) if tab is not None else None
+            tab_win_id = (
+                normalize_window_id(getattr(tab, "tmux_window_id", None))
+                if tab is not None
+                else None
+            )
+            return (host_window_id, tab_conn_id, tab_win_id)
+        except Exception as exc:
+            logger.debug("Could not inspect active iTerm2 host window/tab: %s", exc)
+            return (None, None, None)
+
+    @staticmethod
+    def _pick_session_window(sess: SessionNode) -> Optional[WindowNode]:
+        for win in sess.windows:
+            if win.tmux_active:
+                return win
+        return sess.windows[0] if sess.windows else None
+
+    @classmethod
+    def _resolve_active_target(
+        cls,
+        snap: TreeSnapshot,
+        tab_conn_id: Optional[str],
+        tab_win_id: Optional[str],
+    ) -> Tuple[Optional[SessionNode], Optional[WindowNode]]:
+        """Resolve the currently active `(session, window)` from iTerm2 tab and snapshot."""
+        if not snap.sessions:
+            return (None, None)
+
+        # 1. Exact current iTerm2 tmux tab window match (preferring same connection).
+        if tab_win_id:
+            if tab_conn_id:
+                for sess in snap.sessions:
+                    if sess.connection_id != tab_conn_id:
+                        continue
+                    for win in sess.windows:
+                        if win.window_id == tab_win_id:
+                            return (sess, win)
+            for sess in snap.sessions:
+                for win in sess.windows:
+                    if win.window_id == tab_win_id:
+                        return (sess, win)
+
+        # 2. Pane explicitly marked as focused in iTerm2.
+        for sess in snap.sessions:
+            for win in sess.windows:
+                for pane in win.panes:
+                    if pane.iterm_focused:
+                        return (sess, win)
+
+        # 3. Attached session (preferring current tmux connection).
+        if tab_conn_id:
+            for sess in snap.sessions:
+                if sess.connection_id == tab_conn_id and (sess.iterm_attached or sess.attached):
+                    return (sess, cls._pick_session_window(sess))
+        for sess in snap.sessions:
+            if sess.iterm_attached or sess.attached:
+                return (sess, cls._pick_session_window(sess))
+
+        # 4. Fallback to first session.
+        first = snap.sessions[0]
+        return (first, cls._pick_session_window(first))
+
+    async def _run_rename_prompt(
+        self,
+        *,
+        connection_id: Optional[str],
+        target_type: str,
+        target_id: str,
+        current_name: str,
+        subtitle: str,
+        host_window_id: Optional[str],
+    ) -> None:
+        """Close modal nav, open native `TextInputAlert`, and rename on confirmation."""
+        self._nav.close_nav()
+        await self.sync_filter_state()
+        await self._broadcast_state()
+
+        alert_cls = getattr(self._iterm2, "TextInputAlert", None)
+        if alert_cls is None:
+            logger.warning("iterm2.TextInputAlert is unavailable; cannot open rename prompt")
+            return
+
+        title = "Rename tmux Session" if target_type == "session" else "Rename tmux Window"
+        placeholder = (
+            "Enter session name" if target_type == "session" else "Enter window name"
+        )
+        new_name: Optional[str] = None
+        try:
+            alert = alert_cls(
+                title,
+                subtitle,
+                placeholder,
+                current_name,
+                window_id=host_window_id,
+            )
+            new_name = await alert.async_run(self._connection)
+        except Exception as exc:
+            logger.warning("Rename prompt failed for %s %s: %s", target_type, target_id, exc)
+            return
+        finally:
+            self._ignore_keystrokes_until = (
+                time.monotonic() + POST_ACTIVATE_RELEASE_DELAY_SECONDS
+            )
+            await self.sync_filter_state()
+
+        if new_name is None:
+            logger.info("Cancelled rename prompt for %s %s", target_type, target_id)
+            return
+
+        clean_name = new_name.strip()
+        if not clean_name or clean_name == current_name:
+            return
+
+        logger.info(
+            "Renaming tmux %s %s (%r -> %r)",
+            target_type,
+            target_id,
+            current_name,
+            clean_name,
+        )
+        await self._bridge.rename_target(
+            connection_id=connection_id,
+            target_type=target_type,
+            target_id=target_id,
+            new_name=clean_name,
+        )
+        await self._refresh_state()
+
+    async def prompt_rename_active(self, target_type: str) -> None:
+        """Prompt to rename the active tmux window (`Ctrl+b ,`) or session (`Ctrl+b $`)."""
+        snap = await self._get_snapshot()
+        if not snap.sessions:
+            self._nav.close_nav()
+            await self.sync_filter_state()
+            await self._broadcast_state()
+            return
+
+        host_window_id, tab_conn_id, tab_win_id = await self._get_host_window_and_tab()
+        sess, win = self._resolve_active_target(snap, tab_conn_id, tab_win_id)
+        if sess is None:
+            self._nav.close_nav()
+            await self.sync_filter_state()
+            await self._broadcast_state()
+            return
+
+        if target_type == "session":
+            target_id = sess.session_id
+            current_name = sess.name
+            subtitle = f"Session {sess.session_id}"
+        else:
+            if win is None:
+                self._nav.close_nav()
+                await self.sync_filter_state()
+                await self._broadcast_state()
+                return
+            target_id = win.window_id
+            current_name = win.name
+            subtitle = f"{sess.name} · window {win.window_index} ({win.window_id})"
+
+        await self._run_rename_prompt(
+            connection_id=sess.connection_id,
+            target_type=target_type,
+            target_id=target_id,
+            current_name=current_name,
+            subtitle=subtitle,
+            host_window_id=host_window_id,
+        )
+
+    async def prompt_rename_nav_target(
+        self,
+        snap: TreeSnapshot,
+        target: Dict[str, Optional[str]],
+    ) -> None:
+        """Prompt to rename the highlighted session or window from `choose-tree`."""
+        conn_id = target.get("connection_id")
+        target_type = target.get("target_type") or ""
+        target_id = target.get("target_id") or ""
+        if target_type not in {"session", "window"} or not target_id:
+            self._nav.close_nav()
+            await self.sync_filter_state()
+            await self._broadcast_state()
+            return
+
+        current_name = ""
+        subtitle = (
+            f"Session {target_id}" if target_type == "session" else f"Window {target_id}"
+        )
+
+        if target_type == "session":
+            matched_sess: Optional[SessionNode] = None
+            for sess in snap.sessions:
+                if sess.session_id != target_id:
+                    continue
+                if matched_sess is None:
+                    matched_sess = sess
+                if sess.connection_id == conn_id:
+                    matched_sess = sess
+                    break
+            if matched_sess is not None:
+                current_name = matched_sess.name
+                subtitle = f"Session {matched_sess.session_id}"
+        else:
+            matched_pair: Optional[Tuple[SessionNode, WindowNode]] = None
+            for sess in snap.sessions:
+                for win in sess.windows:
+                    if win.window_id != target_id:
+                        continue
+                    if matched_pair is None:
+                        matched_pair = (sess, win)
+                    if sess.connection_id == conn_id:
+                        matched_pair = (sess, win)
+                        break
+                if matched_pair is not None and matched_pair[0].connection_id == conn_id:
+                    break
+            if matched_pair is not None:
+                m_sess, m_win = matched_pair
+                current_name = m_win.name
+                subtitle = f"{m_sess.name} · window {m_win.window_index} ({m_win.window_id})"
+
+        host_window_id, _, _ = await self._get_host_window_and_tab()
+        await self._run_rename_prompt(
+            connection_id=conn_id,
+            target_type=target_type,
+            target_id=target_id,
+            current_name=current_name,
+            subtitle=subtitle,
+            host_window_id=host_window_id,
+        )
+
     async def open_choose_tree(self, mode: str) -> None:
         """Activate modal filter first, then broadcast `choose-tree` navigation."""
         snap = await self._get_snapshot()
@@ -271,12 +518,24 @@ class ItermKeyboardController:
             await self._bridge.create_window_in_current_session()
             await self._refresh_state()
 
+        @it.RPC
+        async def tmux_tree_rename_window() -> None:
+            logger.info("RPC invoked: tmux_tree_rename_window()")
+            await self.prompt_rename_active("window")
+
+        @it.RPC
+        async def tmux_tree_rename_session() -> None:
+            logger.info("RPC invoked: tmux_tree_rename_session()")
+            await self.prompt_rename_active("session")
+
         for rpc in (
             tmux_tree_choose_windows,
             tmux_tree_choose_sessions,
             tmux_tree_choose_attention,
             tmux_tree_next_attention,
             tmux_tree_new_window,
+            tmux_tree_rename_window,
+            tmux_tree_rename_session,
         ):
             try:
                 await rpc.async_register(self._connection)
@@ -320,6 +579,9 @@ class ItermKeyboardController:
                 await asyncio.sleep(5.0)
 
     async def _handle_keystroke(self, keystroke: Any) -> None:
+        if time.monotonic() < self._ignore_keystrokes_until:
+            return
+
         key, ctrl, shift, alt, cmd, _raw_chars = decode_keystroke(keystroke, self._iterm2)
 
         # Never interfere with macOS Command shortcuts.
@@ -361,6 +623,19 @@ class ItermKeyboardController:
                     await self._refresh_state()
                 return
 
+            # `Ctrl+b ,` -> rename active tmux window (standard tmux `rename-window`).
+            if not ctrl and not shift and not alt and key == ",":
+                logger.info("Ctrl+b ,: renaming active window")
+                await self.prompt_rename_active("window")
+                return
+
+            # `Ctrl+b $` -> rename active tmux session (standard tmux `rename-session`).
+            # `$` requires Shift on US keyboards, so do not require `not shift`.
+            if not ctrl and not alt and key == "$":
+                logger.info("Ctrl+b $: renaming active session")
+                await self.prompt_rename_active("session")
+                return
+
             # Tolerate `Control` still being held slightly late during rapid `Ctrl+b s/w/a` chords.
             if not alt:
                 lower = key.lower()
@@ -398,6 +673,9 @@ class ItermKeyboardController:
                 finally:
                     await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
                     await self._refresh_state()
+            elif outcome.kind == "rename" and outcome.target:
+                logger.info("choose-tree renaming target=%s via key=%r", outcome.target, key)
+                await self.prompt_rename_nav_target(snap, outcome.target)
             elif outcome.kind == "cancel":
                 logger.info("choose-tree cancelled via key=%r", key)
                 await self.sync_filter_state()

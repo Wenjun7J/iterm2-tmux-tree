@@ -58,18 +58,50 @@ class _FakeSession:
 
 
 class _FakeTab:
-    def __init__(self, sess: _FakeSession) -> None:
+    def __init__(
+        self,
+        sess: _FakeSession,
+        *,
+        tmux_connection_id: str | None = None,
+        tmux_window_id: str | None = None,
+    ) -> None:
         self.current_session = sess
+        self.tmux_connection_id = tmux_connection_id
+        self.tmux_window_id = tmux_window_id
 
 
 class _FakeWindow:
-    def __init__(self, sess: _FakeSession) -> None:
-        self.current_tab = _FakeTab(sess)
+    def __init__(
+        self,
+        sess: _FakeSession,
+        *,
+        window_id: str = "pty-HOST-WIN",
+        tmux_connection_id: str | None = None,
+        tmux_window_id: str | None = None,
+    ) -> None:
+        self.window_id = window_id
+        self.current_tab = _FakeTab(
+            sess,
+            tmux_connection_id=tmux_connection_id,
+            tmux_window_id=tmux_window_id,
+        )
 
 
 class _FakeApp:
-    def __init__(self, sess: _FakeSession) -> None:
-        self.current_terminal_window = _FakeWindow(sess)
+    def __init__(
+        self,
+        sess: _FakeSession,
+        *,
+        window_id: str = "pty-HOST-WIN",
+        tmux_connection_id: str | None = None,
+        tmux_window_id: str | None = None,
+    ) -> None:
+        self.current_terminal_window = _FakeWindow(
+            sess,
+            window_id=window_id,
+            tmux_connection_id=tmux_connection_id,
+            tmux_window_id=tmux_window_id,
+        )
 
 
 class _FakeIterm2:
@@ -77,13 +109,55 @@ class _FakeIterm2:
     Keycode = _Keycode
     KeystrokePattern = _KeystrokePattern
 
-    def __init__(self, events: List[str], active_session: _FakeSession) -> None:
+    def __init__(
+        self,
+        events: List[str],
+        active_session: _FakeSession,
+        *,
+        tmux_connection_id: str | None = None,
+        tmux_window_id: str | None = None,
+    ) -> None:
         self.events = events
         self.active_session = active_session
+        self.tmux_connection_id = tmux_connection_id
+        self.tmux_window_id = tmux_window_id
         self.active_filters: List[Any] = []
         self.max_concurrent_filters = 0
         self.already_subscribed_count = 0
         self.effective_patterns: List[Any] = []
+        self.alert_calls: List[Dict[str, Any]] = []
+        self.next_alert_result: Any = None
+
+    def TextInputAlert(
+        self,
+        title: str,
+        subtitle: str,
+        placeholder: str,
+        default_value: str,
+        window_id: str | None = None,
+    ) -> Any:
+        parent = self
+
+        class _Alert:
+            async def async_run(self, _conn: Any) -> Any:
+                parent.events.append("alert_run")
+                parent.alert_calls.append(
+                    {
+                        "title": title,
+                        "subtitle": subtitle,
+                        "placeholder": placeholder,
+                        "default_value": default_value,
+                        "window_id": window_id,
+                        "active_keycodes": (
+                            list(parent.effective_patterns[0].keycodes)
+                            if parent.effective_patterns
+                            else []
+                        ),
+                    }
+                )
+                return parent.next_alert_result
+
+        return _Alert()
 
     def KeystrokeFilter(self, _conn: Any, patterns: Any) -> Any:
         parent = self
@@ -112,13 +186,18 @@ class _FakeIterm2:
         return _FilterCtx()
 
     async def async_get_app(self, _conn: Any) -> _FakeApp:
-        return _FakeApp(self.active_session)
+        return _FakeApp(
+            self.active_session,
+            tmux_connection_id=self.tmux_connection_id,
+            tmux_window_id=self.tmux_window_id,
+        )
 
 
 class _FakeBridge:
     def __init__(self, events: List[str]) -> None:
         self.events = events
         self.activated: List[Dict[str, Any]] = []
+        self.renamed: List[Dict[str, Any]] = []
 
     async def activate_target(self, **kwargs: Any) -> Dict[str, Any]:
         self.events.append("activate_target")
@@ -132,6 +211,11 @@ class _FakeBridge:
     async def create_window_in_current_session(self, *, name: str | None = None) -> Dict[str, Any]:
         self.events.append("create_window_in_current_session")
         return {"ok": True, "window_id": "@99"}
+
+    async def rename_target(self, **kwargs: Any) -> Dict[str, Any]:
+        self.events.append("rename_target")
+        self.renamed.append(kwargs)
+        return {"ok": True}
 
 
 def _make_snapshot() -> TreeSnapshot:
@@ -462,6 +546,170 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
 
         key, ctrl, shift, alt, cmd, raw = decode_keystroke(_BadKeycodeStroke(), _FakeIterm2)
         self.assertEqual((key, ctrl, shift, alt, cmd, raw), ("x", False, False, False, False, "x"))
+
+    async def test_ctrl_b_comma_and_dollar_rename_active_window_and_session(self) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(
+            events,
+            active_sess,
+            tmux_connection_id="local",
+            tmux_window_id="210",
+        )
+        bridge = _FakeBridge(events)
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append("broadcast")
+
+        async def _refresh() -> None:
+            events.append("refresh")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_refresh,
+        )
+        await ctrl.sync_filter_state()
+        ctrl_b = _FakeKeystroke(
+            "\x02",
+            keycode=_Keycode.ANSI_B,
+            modifiers=[_Modifier.CONTROL],
+            characters_ignoring_modifiers="b",
+        )
+
+        # 1. `Ctrl+b ,`: releases modal filter before TextInputAlert, renames active window.
+        events.clear()
+        fake_it.next_alert_result = "work-win"
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(_FakeKeystroke(","))
+
+        self.assertEqual(len(fake_it.alert_calls), 1)
+        self.assertEqual(fake_it.alert_calls[0]["title"], "Rename tmux Window")
+        self.assertEqual(fake_it.alert_calls[0]["default_value"], "agy")
+        self.assertEqual(fake_it.alert_calls[0]["window_id"], "pty-HOST-WIN")
+        # Modal filter MUST be released back to resting Ctrl+b filter before the alert opens.
+        self.assertEqual(fake_it.alert_calls[0]["active_keycodes"], [_Keycode.ANSI_B])
+        self.assertEqual(
+            bridge.renamed,
+            [
+                {
+                    "connection_id": "local",
+                    "target_type": "window",
+                    "target_id": "@210",
+                    "new_name": "work-win",
+                }
+            ],
+        )
+        self.assertLess(events.index("alert_run"), events.index("rename_target"))
+        self.assertLess(events.index("rename_target"), events.index("refresh"))
+        self.assertEqual(active_sess.sent_texts, [])
+
+        # Immediate stray keystroke right after alert dismissal is debounced.
+        await ctrl._handle_keystroke(ctrl_b)
+        self.assertFalse(nav.prefix_pending)
+
+        # 2. `Ctrl+b $` (with Shift modifier): renames active session.
+        ctrl._ignore_keystrokes_until = 0.0
+        fake_it.next_alert_result = "work-sess"
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(
+            _FakeKeystroke("$", modifiers=[_Modifier.SHIFT], characters_ignoring_modifiers="4")
+        )
+        self.assertEqual(len(fake_it.alert_calls), 2)
+        self.assertEqual(fake_it.alert_calls[1]["title"], "Rename tmux Session")
+        self.assertEqual(fake_it.alert_calls[1]["default_value"], "agy")
+        self.assertEqual(fake_it.alert_calls[1]["window_id"], "pty-HOST-WIN")
+        self.assertEqual(
+            bridge.renamed[1],
+            {
+                "connection_id": "local",
+                "target_type": "session",
+                "target_id": "$2",
+                "new_name": "work-sess",
+            },
+        )
+
+        # 3. Cancelling TextInputAlert (returns None) performs no rename.
+        ctrl._ignore_keystrokes_until = 0.0
+        fake_it.next_alert_result = None
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(_FakeKeystroke(","))
+        self.assertEqual(len(bridge.renamed), 2)
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+
+    async def test_ctrl_b_s_then_comma_renames_selected_session(self) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        bridge = _FakeBridge(events)
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append("broadcast")
+
+        async def _refresh() -> None:
+            events.append("refresh")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_refresh,
+        )
+        await ctrl.sync_filter_state()
+        fake_it.next_alert_result = "renamed-agy"
+
+        await ctrl._handle_keystroke(
+            _FakeKeystroke(
+                "\x02",
+                keycode=_Keycode.ANSI_B,
+                modifiers=[_Modifier.CONTROL],
+                characters_ignoring_modifiers="b",
+            )
+        )
+        await ctrl._handle_keystroke(_FakeKeystroke("s", keycode=_Keycode.ANSI_S))
+        self.assertTrue(nav.active)
+        self.assertEqual(nav.mode, "sessions")
+
+        await ctrl._handle_keystroke(_FakeKeystroke(","))
+        self.assertFalse(nav.active)
+        self.assertEqual(len(fake_it.alert_calls), 1)
+        self.assertEqual(fake_it.alert_calls[0]["title"], "Rename tmux Session")
+        self.assertEqual(fake_it.alert_calls[0]["default_value"], "agy")
+        self.assertEqual(fake_it.alert_calls[0]["window_id"], "pty-HOST-WIN")
+        self.assertEqual(fake_it.alert_calls[0]["active_keycodes"], [_Keycode.ANSI_B])
+        self.assertEqual(
+            bridge.renamed,
+            [
+                {
+                    "connection_id": "local",
+                    "target_type": "session",
+                    "target_id": "$2",
+                    "new_name": "renamed-agy",
+                }
+            ],
+        )
+        self.assertEqual(fake_it.already_subscribed_count, 0)
+        self.assertEqual(fake_it.max_concurrent_filters, 1)
+        self.assertEqual(active_sess.sent_texts, [])
 
 
 if __name__ == "__main__":

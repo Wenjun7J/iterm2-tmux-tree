@@ -53,7 +53,7 @@ class NavItem:
 class NavOutcome:
     """Result returned after handling a keyboard navigation keystroke."""
 
-    kind: str  # "noop" | "render" | "activate" | "cancel"
+    kind: str  # "noop" | "render" | "activate" | "cancel" | "rename"
     target: Optional[Dict[str, Optional[str]]] = None
 
 
@@ -363,6 +363,35 @@ class TreeNavController:
             return NavOutcome("render")
 
         current = items[cur_idx]
+
+        # Rename highlighted session or window (`,` / `r` for highlighted row, `$` for its session)
+        if not ctrl and key in {",", "r"}:
+            if current.kind == "session":
+                target = {
+                    "connection_id": current.connection_id,
+                    "target_type": "session",
+                    "target_id": current.session_id,
+                }
+                self.close_nav()
+                return NavOutcome("rename", target)
+            if current.window_id:
+                target = {
+                    "connection_id": current.connection_id,
+                    "target_type": "window",
+                    "target_id": current.window_id,
+                }
+                self.close_nav()
+                return NavOutcome("rename", target)
+            return NavOutcome("noop")
+
+        if not ctrl and key == "$":
+            target = {
+                "connection_id": current.connection_id,
+                "target_type": "session",
+                "target_id": current.session_id,
+            }
+            self.close_nav()
+            return NavOutcome("rename", target)
 
         # Expand / step into child
         if key in {"l", "ArrowRight"}:

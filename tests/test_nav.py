@@ -206,6 +206,58 @@ class TestNavController(unittest.TestCase):
         self.assertEqual(outcome.target["window_id"], "@3")
         self.assertEqual(outcome.target["pane_id"], "%4")
 
+    def test_comma_and_dollar_trigger_rename_for_highlighted_row(self) -> None:
+        snap = _make_sample_snapshot()
+        nav = TreeNavController()
+
+        # In sessions mode, `,` and `r` rename the highlighted session.
+        nav.open_nav(snap, "sessions")
+        self.assertEqual(nav.cursor_key, "s:local:$0")
+        outcome = nav.handle_nav_key(snap, ",")
+        self.assertEqual(outcome.kind, "rename")
+        self.assertEqual(
+            outcome.target,
+            {"connection_id": "local", "target_type": "session", "target_id": "$0"},
+        )
+        self.assertFalse(nav.active)
+
+        nav.open_nav(snap, "sessions")
+        outcome = nav.handle_nav_key(snap, "r")
+        self.assertEqual(outcome.kind, "rename")
+        self.assertEqual(
+            outcome.target,
+            {"connection_id": "local", "target_type": "session", "target_id": "$0"},
+        )
+        self.assertFalse(nav.active)
+
+        # In windows mode, `,` renames the highlighted window, while `$` renames its session.
+        nav.open_nav(snap, "windows")
+        self.assertEqual(nav.cursor_key, "w:local:$0:@1")
+        outcome = nav.handle_nav_key(snap, ",")
+        self.assertEqual(outcome.kind, "rename")
+        self.assertEqual(
+            outcome.target,
+            {"connection_id": "local", "target_type": "window", "target_id": "@1"},
+        )
+        self.assertFalse(nav.active)
+
+        nav.open_nav(snap, "windows")
+        outcome = nav.handle_nav_key(snap, "$")
+        self.assertEqual(outcome.kind, "rename")
+        self.assertEqual(
+            outcome.target,
+            {"connection_id": "local", "target_type": "session", "target_id": "$0"},
+        )
+        self.assertFalse(nav.active)
+
+        # Inside `/` live filter mode, `,` appends to the filter query instead of renaming.
+        nav.open_nav(snap, "windows")
+        self.assertEqual(nav.handle_nav_key(snap, "/").kind, "render")
+        outcome = nav.handle_nav_key(snap, ",")
+        self.assertEqual(outcome.kind, "render")
+        self.assertEqual(nav.filter_query, ",")
+        self.assertTrue(nav.active)
+
 
 if __name__ == "__main__":
     unittest.main()
