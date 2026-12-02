@@ -199,6 +199,8 @@ class _FakeBridge:
         self.activated: List[Dict[str, Any]] = []
         self.renamed: List[Dict[str, Any]] = []
         self.next_attention_ok: bool = True
+        self.next_attention_response: Dict[str, Any] | None = None
+        self.next_attention_exc: Exception | None = None
 
     async def activate_target(self, **kwargs: Any) -> Dict[str, Any]:
         self.events.append("activate_target")
@@ -207,9 +209,13 @@ class _FakeBridge:
 
     async def jump_next_attention(self) -> Dict[str, Any]:
         self.events.append("jump_next_attention")
+        if self.next_attention_exc is not None:
+            raise self.next_attention_exc
+        if self.next_attention_response is not None:
+            return self.next_attention_response
         if self.next_attention_ok:
             return {"ok": True}
-        return {"ok": False, "error": "No sessions currently need attention."}
+        return {"ok": False, "empty": True, "error": "No sessions currently need attention."}
 
     async def create_window_in_current_session(self, *, name: str | None = None) -> Dict[str, Any]:
         self.events.append("create_window_in_current_session")
@@ -773,6 +779,64 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake_it.already_subscribed_count, 0)
         self.assertEqual(fake_it.max_concurrent_filters, 1)
         self.assertEqual(active_sess.sent_texts, [])
+
+    async def test_ctrl_b_a_flashes_actual_error_when_attention_switch_fails(self) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        bridge = _FakeBridge(events)
+        bridge.next_attention_response = {
+            "ok": False,
+            "error": "Target tmux connection is no longer available.",
+        }
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append("broadcast")
+
+        async def _refresh() -> None:
+            events.append("refresh")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_refresh,
+        )
+        await ctrl.sync_filter_state()
+        ctrl_b = _FakeKeystroke(
+            "\x02",
+            keycode=_Keycode.ANSI_B,
+            modifiers=[_Modifier.CONTROL],
+            characters_ignoring_modifiers="b",
+        )
+
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(_FakeKeystroke("a"))
+        self.assertEqual(
+            nav.get_flash_message(),
+            "Target tmux connection is no longer available",
+        )
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+
+        bridge.next_attention_response = None
+        bridge.next_attention_exc = RuntimeError(
+            "Target native tab did not become visible; acknowledgement skipped."
+        )
+        await ctrl._handle_keystroke(ctrl_b)
+        await ctrl._handle_keystroke(_FakeKeystroke("a"))
+        self.assertEqual(
+            nav.get_flash_message(),
+            "Target native tab did not become visible",
+        )
+        self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
 
 
 if __name__ == "__main__":

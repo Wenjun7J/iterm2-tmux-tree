@@ -472,12 +472,24 @@ class ItermKeyboardController:
         )
 
     async def trigger_next_attention(self) -> None:
-        """Jump to the oldest unread `ATTN` window, or flash footer notice when clear."""
+        """Jump to the oldest unread `ATTN` window, or flash footer notice on empty/failure."""
         self._nav.close_nav()
         try:
             res = await self._bridge.jump_next_attention()
             if not res.get("ok"):
-                self._nav.set_flash("No windows need attention")
+                error = str(res.get("error") or "").strip()
+                if (
+                    res.get("empty")
+                    or not error
+                    or "no sessions currently need attention" in error.lower()
+                ):
+                    self._nav.set_flash("No windows need attention")
+                else:
+                    self._nav.set_flash(error.rstrip("."))
+        except RuntimeError as exc:
+            logger.warning("Failed to jump to attention window: %s", exc)
+            message = str(exc).split(";", 1)[0].strip().rstrip(".")
+            self._nav.set_flash(message or "Failed to switch to attention window")
         finally:
             await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
             await self._refresh_state()

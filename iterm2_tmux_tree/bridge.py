@@ -1377,7 +1377,11 @@ class TmuxTreeBridge:
                 )
 
         if not candidates:
-            return {"ok": False, "error": "No sessions currently need attention."}
+            return {
+                "ok": False,
+                "empty": True,
+                "error": "No sessions currently need attention.",
+            }
 
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         _, _, _, _, conn_id, sess_id, win_id, pane_id = candidates[0]
