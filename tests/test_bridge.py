@@ -550,6 +550,50 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res2["ok"])
         self.assertEqual(len(s1.activated_calls), 1)
 
+    async def test_collect_snapshot_auto_acks_focused_window_only_when_iterm_app_is_active(
+        self,
+    ) -> None:
+        panes_output = SEP.join(
+            (
+                "$0", "agy", "1", "", "@1", "1", "agy", "1", "0", "0",
+                '["agent-notify-213"]', "1796906255.226",
+                "%1", "1", "1", "101", "agy", "/Users/dev", "⠋ agy · Task",
+            )
+        )
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], current_session=None)
+        t1.current_session = None
+        win = FakeWindow([t1], current_tab=None)
+        win.current_tab = None
+        app = FakeApp([win])
+        # Exercise single-window / single-tab / single-session focus fallbacks.
+        app.current_terminal_window = None
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=panes_output)
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        # 1. iTerm2 in background (`app_active = False`): keep ATTN and do NOT auto-ack.
+        app.app_active = False
+        snap_bg = await bridge.collect_snapshot()
+        self.assertEqual(snap_bg.total_attention_windows, 1)
+        self.assertFalse(snap_bg.sessions[0].windows[0].panes[0].iterm_focused)
+        self.assertFalse(any(c.startswith("run-shell") for c in conn.commands))
+
+        # 2. User returns to iTerm2 (`app_active = True`): resolves focus, clears ATTN, sends seen.
+        app.app_active = True
+        snap_fg = await bridge.collect_snapshot()
+        self.assertEqual(snap_fg.total_attention_windows, 0)
+        w1 = snap_fg.sessions[0].windows[0]
+        self.assertTrue(w1.panes[0].iterm_focused)
+        self.assertEqual(w1.status, NodeStatus.WORKING.value)
+        self.assertFalse(w1.notify_unread)
+        seen_cmds = [c for c in conn.commands if c.startswith("run-shell") and "seen @1" in c]
+        self.assertEqual(len(seen_cmds), 1)
+
+        # 3. Immediate second poll within cooldown does not duplicate `run-shell ... seen @1`.
+        await bridge.collect_snapshot()
+        seen_cmds_after = [c for c in conn.commands if c.startswith("run-shell") and "seen @1" in c]
+        self.assertEqual(len(seen_cmds_after), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

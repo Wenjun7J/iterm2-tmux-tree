@@ -465,8 +465,11 @@ def build_tree_snapshot(
                 if pane.status == NodeStatus.ATTENTION.value:
                     pane_attention_count += 1
 
-            win_bell_or_notify = window_node.bell_flag or window_notify_unread.get(win_key, False)
-            # If the window has a tmux bell or agent-notify unread flag, mark it as needing attention
+            window_is_focused = any(p.iterm_focused for p in window_node.panes)
+            win_bell_or_notify = (not window_is_focused) and (
+                window_node.bell_flag or window_notify_unread.get(win_key, False)
+            )
+            # If an unfocused window has a tmux bell or agent-notify unread flag, mark it as needing attention
             # even when individual panes did not emit a separate iTerm2 bellCount delta.
             if win_bell_or_notify:
                 win_attention = max(1, pane_attention_count)

@@ -28,6 +28,7 @@ except ImportError:  # Allows running unit tests outside iTerm2's bundled runtim
 
 
 logger = logging.getLogger("iterm2_tmux_tree.bridge")
+AUTO_ACK_COOLDOWN_SECONDS = 2.0
 
 
 def quote_tmux_arg(value: str) -> str:
@@ -93,6 +94,7 @@ class TmuxTreeBridge:
         self._local_run_fn = local_run_fn or run_local_tmux
         self._last_bell_counts: Dict[str, int] = {}
         self._unread_panes: Set[Tuple[Optional[str], str]] = set()
+        self._auto_ack_cooldown: Dict[Tuple[Optional[str], str], float] = {}
         self._conn_meta_cache: Dict[str, Tuple[str, str, str]] = {}
         self._last_snapshot: Optional[TreeSnapshot] = None
         self._activate_lock = asyncio.Lock()
@@ -129,12 +131,43 @@ class TmuxTreeBridge:
         pane_sessions: Dict[Tuple[Optional[str], str], Any] = {}
         pane_info: Dict[Tuple[Optional[str], str], Tuple[str, bool]] = {}
 
+        app_active = getattr(app, "app_active", None)
+        app_is_active = app_active is not False
+
         focused_session_id: Optional[str] = None
         current_win = self._current_window(app)
+        if current_win is None:
+            all_wins = self._iter_windows(app)
+            if len(all_wins) == 1:
+                current_win = all_wins[0]
         if current_win is not None:
+            win_tabs = list(getattr(current_win, "tabs", []) or [])
             current_tab = getattr(current_win, "current_tab", None)
+            if current_tab is None or (win_tabs and current_tab not in win_tabs):
+                sel_tab_id = getattr(current_win, "selected_tab_id", None)
+                if sel_tab_id:
+                    current_tab = next(
+                        (t for t in win_tabs if getattr(t, "tab_id", None) == sel_tab_id),
+                        None,
+                    )
+                if current_tab is None and len(win_tabs) == 1:
+                    current_tab = win_tabs[0]
             if current_tab is not None:
+                tab_sessions = list(getattr(current_tab, "sessions", []) or [])
                 current_sess = getattr(current_tab, "current_session", None)
+                if current_sess is None:
+                    active_sid = getattr(current_tab, "active_session_id", None)
+                    if active_sid:
+                        current_sess = next(
+                            (
+                                s
+                                for s in tab_sessions
+                                if getattr(s, "session_id", None) == active_sid
+                            ),
+                            None,
+                        )
+                    if current_sess is None and len(tab_sessions) == 1:
+                        current_sess = tab_sessions[0]
                 if current_sess is not None:
                     focused_session_id = getattr(current_sess, "session_id", None)
 
@@ -155,7 +188,9 @@ class TmuxTreeBridge:
                     if not sess_id:
                         continue
                     seen_iterm_sessions.add(sess_id)
-                    is_focused = sess_id == focused_session_id
+                    is_focused = bool(
+                        app_is_active and focused_session_id and sess_id == focused_session_id
+                    )
 
                     try:
                         raw_pane = await session.async_get_variable("tmuxWindowPane")
@@ -221,6 +256,41 @@ class TmuxTreeBridge:
         sess_id = normalize_session_id(raw_sess)
         self._conn_meta_cache[conn_id] = (server_key, sess_id or "", client_name)
         return (server_key, sess_id, client_name)
+
+    async def _auto_ack_focused_window(
+        self,
+        tmux_conn: Any,
+        *,
+        conn_id: Optional[str],
+        window_id: str,
+        clear_bell: bool,
+        clear_groups: bool,
+    ) -> None:
+        """Clear tmux bell flag and `@agent_notify_groups` for an actively viewed window."""
+        norm_win = normalize_window_id(window_id) or window_id
+        ack_key = (conn_id, norm_win)
+        now_mono = time.monotonic()
+        if now_mono - self._auto_ack_cooldown.get(ack_key, -999.0) < AUTO_ACK_COOLDOWN_SECONDS:
+            return
+        self._auto_ack_cooldown[ack_key] = now_mono
+        logger.info(
+            "Auto-acknowledging focused tmux window %s on conn=%s (bell=%s, groups=%s)",
+            norm_win,
+            conn_id,
+            clear_bell,
+            clear_groups,
+        )
+        try:
+            if clear_bell:
+                await tmux_conn.async_send_command(f"select-window -t {norm_win}")
+            if clear_groups:
+                command = (
+                    'python3 "$HOME/.config/tmux/agent-notify.py" '
+                    f'--socket #{{q:socket_path}} seen {norm_win}'
+                )
+                await tmux_conn.async_send_command("run-shell " + quote_tmux_arg(command))
+        except Exception as exc:
+            logger.debug("Auto-ack failed for focused window %s: %s", norm_win, exc)
 
     async def collect_snapshot(self) -> TreeSnapshot:
         """Build a complete live `TreeSnapshot` across active `-CC` connections or local tmux."""
@@ -305,6 +375,27 @@ class TmuxTreeBridge:
                 pane_to_iterm=iterm_state.pane_info,
                 unread_panes=self._unread_panes,
             )
+            for sess_node in sub.sessions:
+                for win_node in sess_node.windows:
+                    window_is_focused = any(p.iterm_focused for p in win_node.panes)
+                    has_unfocused_unread_pane = any(
+                        (not p.iterm_focused) and p.status_reason == "unread bell"
+                        for p in win_node.panes
+                    )
+                    if (
+                        window_is_focused
+                        and not has_unfocused_unread_pane
+                        and (win_node.bell_flag or win_node.notify_unread)
+                    ):
+                        await self._auto_ack_focused_window(
+                            conn,
+                            conn_id=sess_node.connection_id,
+                            window_id=win_node.window_id,
+                            clear_bell=win_node.bell_flag,
+                            clear_groups=win_node.notify_unread,
+                        )
+                        win_node.bell_flag = False
+                        win_node.notify_unread = False
             combined_sessions.extend(sub.sessions)
             working_sessions += sub.working_sessions
             attention_sessions += sub.attention_sessions

@@ -235,6 +235,56 @@ class TestParser(unittest.TestCase):
             "Spill-to-disk task",
         )
 
+    def test_focused_window_clears_bell_and_notify_groups_attention_while_keeping_approval_prompt(
+        self,
+    ) -> None:
+        # Focused working pane with residual bell_flag and @agent_notify_groups -> WORKING, 0 ATTN.
+        working_line = _make_pane_line(
+            window_id="@1",
+            window_bell="1",
+            notify_groups='["agent-notify-1"]',
+            pane_id="%1",
+            command="agy",
+            title="⠋ agy",
+        )
+        snap = build_tree_snapshot(
+            [working_line],
+            source="tmux-cc",
+            connection_id="local",
+            attached_session_map={"$0": "local"},
+            visible_tabs={("local", "@1"): "tab-1"},
+            pane_to_iterm={("local", "%1"): ("iterm-1", True)},
+            now=1.0,
+        )
+        win = snap.sessions[0].windows[0]
+        self.assertEqual(win.status, NodeStatus.WORKING.value)
+        self.assertEqual(win.attention_count, 0)
+        self.assertEqual(win.panes[0].status, NodeStatus.WORKING.value)
+        self.assertTrue(win.bell_flag)
+        self.assertTrue(win.notify_unread)
+
+        # Focused pane with an active approval prompt (`[?] agy`) still shows ATTN.
+        approval_line = _make_pane_line(
+            window_id="@1",
+            window_bell="0",
+            notify_groups="",
+            pane_id="%1",
+            command="agy",
+            title="[?] agy",
+        )
+        snap2 = build_tree_snapshot(
+            [approval_line],
+            source="tmux-cc",
+            connection_id="local",
+            attached_session_map={"$0": "local"},
+            visible_tabs={("local", "@1"): "tab-1"},
+            pane_to_iterm={("local", "%1"): ("iterm-1", True)},
+            now=1.0,
+        )
+        win2 = snap2.sessions[0].windows[0]
+        self.assertEqual(win2.status, NodeStatus.ATTENTION.value)
+        self.assertEqual(win2.attention_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
