@@ -8,16 +8,20 @@ import json
 import os
 from pathlib import Path
 import shlex
-import stat
 import sys
-import tempfile
-from typing import Any, Dict, List
+from typing import Any
+
+if __package__:
+    from . import manage
+else:
+    import manage
 
 
 BACKUP_NAME = ".iterm2-tmux-tree-title.json"
 
 
 def plain_text(value: Any) -> str:
+    """Normalize a title field into single-line printable text."""
     if not isinstance(value, str):
         return ""
     return " ".join("".join(c for c in value if c.isprintable() or c.isspace()).split())
@@ -39,44 +43,32 @@ def format_title(data: Any) -> str:
     return label
 
 
-def _write_json(path: Path, data: Dict[str, Any]) -> None:
-    """Replace a JSON file atomically; new backup files are private to the user."""
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), mode)
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def configure_profiles(home: Path, *, uninstall: bool = False) -> List[Path]:
-    """Manage only title settings; retain status lines and all permission settings."""
+def plan_profiles(plan, home: Path, *, uninstall: bool = False, profiles=None) -> None:
+    """Add title changes to a shared read-only plan."""
     command = shlex.join([sys.executable, str(Path(__file__).resolve())])
-    changed: List[Path] = []
-    for profile in sorted((home / ".gemini").glob("antigravity-cli*/settings.json")):
-        # Preserve any existing profile symlink.
-        path = profile.resolve()
-        original = path.read_bytes()
-        settings = json.loads(original)
+    if profiles is None:
+        paths = sorted((home / ".gemini").glob("antigravity-cli*/settings.json"))
+    else:
+        paths = [profile / "settings.json" for profile in profiles]
+    for profile in paths:
+        if not profile.is_file():
+            plan.notes.append(f"Profile not installed: {profile}")
+            continue
+        path = plan.follow(profile)
+        settings = json.loads(plan.text(path))
         if not isinstance(settings, dict):
             raise ValueError(f"Expected a settings object: {profile}")
         backup_path = profile.parent / BACKUP_NAME
-        backup = json.loads(backup_path.read_text()) if backup_path.exists() else None
+        backup = plan.json(backup_path)
         current = settings.get("title")
-
         if uninstall:
-            # A subsequent user edit belongs to the user, not this installer.
             if backup is None or current != backup["installed"]:
                 continue
             if backup["had_title"]:
                 settings["title"] = backup["previous"]
             else:
                 settings.pop("title", None)
+            plan.set(backup_path, {"kind": "absent"})
         else:
             title = dict(current) if isinstance(current, dict) else {}
             title.update(type="command", enabled=True, command=command)
@@ -85,29 +77,36 @@ def configure_profiles(home: Path, *, uninstall: bool = False) -> List[Path]:
             if backup is None or current != backup["installed"]:
                 backup = {"had_title": "title" in settings, "previous": current}
             backup["installed"] = title
-            _write_json(backup_path, backup)
+            plan.write_json(backup_path, backup)
             settings["title"] = title
-
-        if path.read_bytes() != original:
-            raise ValueError(f"Profile changed during configuration: {profile}")
-        _write_json(path, settings)
-        if uninstall:
-            backup_path.unlink()
-        changed.append(profile)
-    return changed
+        plan.write_json(path, settings)
 
 
 def main() -> None:
+    """Run agy title formatting on stdin or delegate profile installation to manage."""
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--install", action="store_true")
     action.add_argument("--uninstall", action="store_true")
+    action.add_argument("--check", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        action="append",
+        help="Explicit agy configuration directory",
+    )
     args = parser.parse_args()
-    if args.install or args.uninstall:
-        for profile in configure_profiles(args.home, uninstall=args.uninstall):
-            print(f"{'Restored' if args.uninstall else 'Configured'} agy title: {profile}")
-        return
+    if args.install or args.uninstall or args.check:
+        command = "check" if args.check else "uninstall" if args.uninstall else "install"
+        options = ["--home", str(args.home), "--component", "agy"]
+        for profile in args.profile or []:
+            options.extend(["--profile", str(profile)])
+        options.append(command)
+        if args.dry_run and command != "check":
+            options.append("--dry-run")
+        raise SystemExit(manage.main(options))
     try:
         data = json.load(sys.stdin)
     except (ValueError, OSError):

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from iterm2_tmux_tree import codex_title
+from iterm2_tmux_tree import codex_title, installation, manage
 from iterm2_tmux_tree.parser import LIST_PANES_FIELDS, SEP, build_tree_snapshot, classify_pane_status
 
 
@@ -87,30 +87,44 @@ base_url = "http://127.0.0.1:1234"
 '''
         self.path.write_text(self.text)
 
+    def _configure(self, *, uninstall: bool = False, profiles=None):
+        explicit = {"agy": [], "codex": list(profiles)} if profiles is not None else None
+        plan = manage.build_plan(
+            self.home, components=("codex",), profiles=explicit, uninstall=uninstall
+        )
+        changed = {change.path for change in plan.changes}
+        installation.apply(plan, operation="uninstall" if uninstall else "install")
+        candidates = (
+            [profile / "config.toml" for profile in profiles]
+            if profiles is not None
+            else sorted(self.home.glob(".codex*/config.toml"))
+        )
+        return [path for path in candidates if path.resolve() in changed]
+
     def test_install_preserves_callbacks_permissions_comments_and_uninstall(self):
         expected = codex_title.load_toml(self.text)
         expected["tui"]["terminal_title"] = codex_title.TITLE_ITEMS
-        self.assertEqual(codex_title.configure_profiles(self.home), [self.path])
+        self.assertEqual(self._configure(), [self.path])
         self.assertEqual(codex_title.load_toml(self.path.read_text()), expected)
         self.assertIn("# Retain the user's", self.path.read_text())
         backup = self.path.parent / codex_title.BACKUP_NAME
         saved = backup.read_bytes()
         self.assertEqual(json.loads(saved)["previous"], ["project"])
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(codex_title.configure_profiles(self.home), [])
+        self.assertEqual(self._configure(), [])
         self.assertEqual(backup.read_bytes(), saved)
         self.path.write_text(self.path.read_text().replace('model = "synthetic-model"', 'model = "later-choice"'))
-        codex_title.configure_profiles(self.home, uninstall=True)
+        self._configure(uninstall=True)
         original = codex_title.load_toml(self.text)
         original["model"] = "later-choice"
         self.assertEqual(codex_title.load_toml(self.path.read_text()), original)
         self.assertFalse(backup.exists())
 
     def test_uninstall_preserves_user_title_changes(self):
-        codex_title.configure_profiles(self.home)
+        self._configure()
         self.path.write_text(codex_title.patch_terminal_title(self.path.read_text(), []))
         before = self.path.read_bytes()
-        self.assertEqual(codex_title.configure_profiles(self.home, uninstall=True), [])
+        self.assertEqual(self._configure(uninstall=True), [])
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_absent_key_multiple_profiles_and_symlinks(self):
@@ -120,10 +134,10 @@ base_url = "http://127.0.0.1:1234"
         actual = self.home / "linked config.toml"
         actual.write_text('model = "synthetic"\n')
         primary.symlink_to(actual)
-        changed = codex_title.configure_profiles(self.home)
+        changed = self._configure()
         self.assertEqual(set(changed), {self.path, primary})
         self.assertTrue(primary.is_symlink())
-        codex_title.configure_profiles(self.home, uninstall=True)
+        self._configure(uninstall=True)
         self.assertEqual(codex_title.load_toml(self.path.read_text()), {"tui": {"notifications": True}})
         self.assertEqual(codex_title.load_toml(actual.read_text()), {"model": "synthetic", "tui": {}})
 
@@ -139,7 +153,7 @@ terminal_title = ["not a setting"]
 status_line = ["model"]''')
         expected = codex_title.load_toml(path.read_text())
         expected["tui"]["terminal_title"] = codex_title.TITLE_ITEMS
-        self.assertEqual(codex_title.configure_profiles(self.home, profiles=[custom]), [path])
+        self.assertEqual(self._configure(profiles=[custom]), [path])
         self.assertEqual(codex_title.load_toml(path.read_text()), expected)
         self.assertEqual(self.path.read_text(), self.text)
 
@@ -147,7 +161,7 @@ status_line = ["model"]''')
         text = 'tui = {terminal_title = ["project"]}\n'
         self.path.write_text(text)
         with self.assertRaises(ValueError):
-            codex_title.configure_profiles(self.home)
+            self._configure()
         self.assertEqual(self.path.read_text(), text)
         self.assertFalse((self.path.parent / codex_title.BACKUP_NAME).exists())
 

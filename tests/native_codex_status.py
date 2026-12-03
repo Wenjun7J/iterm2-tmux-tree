@@ -18,7 +18,8 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from iterm2_tmux_tree.codex_title import configure_profiles
+from iterm2_tmux_tree.installation import apply
+from iterm2_tmux_tree.manage import build_plan
 from iterm2_tmux_tree.parser import classify_pane_status
 
 
@@ -88,7 +89,7 @@ class NativeCodexStatus(unittest.TestCase):
                 'wire_api = "responses"\nrequires_openai_auth = false\n'
                 f'[projects.{json.dumps(str(work))}]\ntrust_level = "trusted"\n'
             )
-            configure_profiles(root)
+            apply(build_plan(root, components=("codex",)))
             tmux = [shutil.which("tmux"), "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
             env = {key: os.environ[key] for key in ("PATH", "HOME", "USER", "LANG") if key in os.environ}
             env.update(CODEX_HOME=str(profile), TERM="tmux-256color")

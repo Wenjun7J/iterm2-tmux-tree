@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from iterm2_tmux_tree import agy_title
+from iterm2_tmux_tree import agy_title, installation, manage
 from iterm2_tmux_tree.parser import LIST_PANES_FIELDS, SEP, build_tree_snapshot
 
 
@@ -94,8 +94,22 @@ class TestAgyTitleInstallation(unittest.TestCase):
         self.path.write_text(json.dumps(self.original))
         os.chmod(self.path, 0o600)
 
+    def _configure(self, *, uninstall: bool = False, profiles=None):
+        explicit = {"agy": list(profiles), "codex": []} if profiles is not None else None
+        plan = manage.build_plan(
+            self.home, components=("agy",), profiles=explicit, uninstall=uninstall
+        )
+        changed = {change.path for change in plan.changes}
+        installation.apply(plan, operation="uninstall" if uninstall else "install")
+        candidates = (
+            [profile / "settings.json" for profile in profiles]
+            if profiles is not None
+            else sorted((self.home / ".gemini").glob("antigravity-cli*/settings.json"))
+        )
+        return [path for path in candidates if path.resolve() in changed]
+
     def test_migrates_only_title_and_restores_it_without_losing_later_settings(self):
-        self.assertEqual(agy_title.configure_profiles(self.home), [self.path])
+        self.assertEqual(self._configure(), [self.path])
         installed = json.loads(self.path.read_text())
         self.assertEqual({k: v for k, v in installed.items() if k != "title"},
                          {k: v for k, v in self.original.items() if k != "title"})
@@ -109,21 +123,21 @@ class TestAgyTitleInstallation(unittest.TestCase):
         saved = backup.read_bytes()
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(agy_title.configure_profiles(self.home), [])
+        self.assertEqual(self._configure(), [])
         self.assertEqual(backup.read_bytes(), saved)
         installed["model"] = "later-user-choice"
         self.path.write_text(json.dumps(installed))
-        self.assertEqual(agy_title.configure_profiles(self.home, uninstall=True), [self.path])
+        self.assertEqual(self._configure(uninstall=True), [self.path])
         self.assertEqual(json.loads(self.path.read_text()), dict(self.original, model="later-user-choice"))
         self.assertFalse(backup.exists())
-        self.assertEqual(agy_title.configure_profiles(self.home, uninstall=True), [])
+        self.assertEqual(self._configure(uninstall=True), [])
 
     def test_uninstall_keeps_later_title_edits(self):
-        agy_title.configure_profiles(self.home)
+        self._configure()
         current = json.loads(self.path.read_text())
         current["title"]["command"] = "my-new-title-command"
         self.path.write_text(json.dumps(current))
-        self.assertEqual(agy_title.configure_profiles(self.home, uninstall=True), [])
+        self.assertEqual(self._configure(uninstall=True), [])
         self.assertEqual(json.loads(self.path.read_text()), current)
 
     def test_absent_title_and_multiple_profiles(self):
@@ -132,8 +146,8 @@ class TestAgyTitleInstallation(unittest.TestCase):
         other = self.home / ".gemini/antigravity-cli/settings.json"
         other.parent.mkdir()
         other.write_text("{}")
-        self.assertEqual(set(agy_title.configure_profiles(self.home)), {self.path, other})
-        agy_title.configure_profiles(self.home, uninstall=True)
+        self.assertEqual(set(self._configure()), {self.path, other})
+        self._configure(uninstall=True)
         self.assertEqual(json.loads(self.path.read_text()), self.original)
         self.assertEqual(json.loads(other.read_text()), {})
 
@@ -141,9 +155,9 @@ class TestAgyTitleInstallation(unittest.TestCase):
         target = self.home / "linked settings.json"
         self.path.rename(target)
         self.path.symlink_to(target)
-        agy_title.configure_profiles(self.home)
+        self._configure()
         self.assertTrue(self.path.is_symlink())
-        agy_title.configure_profiles(self.home, uninstall=True)
+        self._configure(uninstall=True)
         self.assertTrue(self.path.is_symlink())
         self.assertEqual(json.loads(target.read_text()), self.original)
 

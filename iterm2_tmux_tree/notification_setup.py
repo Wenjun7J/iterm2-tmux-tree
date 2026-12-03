@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import copy
 import json
 import os
@@ -16,9 +15,12 @@ import subprocess
 import sys
 
 if __package__:
-    from .codex_title import _write_text, load_toml, patch_config
+    from . import codex_title, manage
+    from .installation import Plan, apply, file_value
 else:
-    from codex_title import _write_text, load_toml, patch_config
+    import codex_title
+    import manage
+    from installation import Plan, apply, file_value
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,44 +34,13 @@ SOURCE_BLOCK = ('\n# BEGIN iterm2-tmux-tree notifications\n'
 WAIT_NOTIFICATIONS = ["approval-requested", "plan-mode-prompt", "async-question"]
 
 
-def snapshot(path):
-    if path.is_symlink():
-        return {"kind": "link", "target": os.readlink(path)}
-    if not path.exists():
-        return {"kind": "absent"}
-    if not path.is_file():
-        raise ValueError(f"Expected a file or symlink: {path}")
-    return {"kind": "file", "data": base64.b64encode(path.read_bytes()).decode(),
-            "mode": path.stat().st_mode & 0o777}
-
-
-def restore(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if value["kind"] == "absent":
-        path.unlink(missing_ok=True)
-    elif value["kind"] == "link":
-        temporary = path.with_name(path.name + ".tmux-tree-link")
-        temporary.unlink(missing_ok=True)
-        try:
-            temporary.symlink_to(value["target"])
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    else:
-        # Managed resource files are UTF-8 scripts/configs or XML launchd plists.
-        _write_text(path, base64.b64decode(value["data"]).decode("utf-8"))
-        path.chmod(value["mode"])
-
-
-def file_value(content, mode=0o600):
-    return {"kind": "file", "data": base64.b64encode(content).decode(), "mode": mode}
-
-
 def field(data, key):
+    """Capture whether ``key`` exists in ``data`` along with its current value."""
     return {"present": key in data, "value": data.get(key)}
 
 
 def source_is_present(text, home):
+    """Return True if ``text`` already sources ``~/.config/tmux/agent-notify.conf``."""
     for line in text.splitlines():
         try:
             words = shlex.split(line, comments=True)
@@ -83,6 +54,7 @@ def source_is_present(text, home):
 
 
 def known_callback(value, home):
+    """Return True if a Codex ``notify`` value is empty or owned by this tool/agent-dev."""
     if not value:
         return True
     if not isinstance(value, list) or len(value) < 2 or not isinstance(value[1], str):
@@ -93,44 +65,29 @@ def known_callback(value, home):
     )
 
 
-def manifest_path(home):
-    base = Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state"))) if home == Path.home() else home / ".local/state"
-    return base / "iterm2-tmux-tree/notifications-install.json"
-
-
-def configure(home, *, uninstall=False):
-    """Plan first, then install atomically per file with rollback on errors.
-
-    Persistent backups contain only owned profile keys and compatibility resources,
-    never full account configurations. Full-file rollback data stays in memory.
-    """
-    state_path = manifest_path(home)
-    previous_state = snapshot(state_path)
-    previous = json.loads(state_path.read_text()) if state_path.exists() else {}
+def plan_configuration(plan, home, *, uninstall=False, profiles=None):
+    """Contribute notification settings and resources without writing any files."""
+    state_path = plan.state / "notifications-install.json"
+    previous = plan.json(state_path, {})
     if uninstall and previous.get("status") not in ("installed", "installing"):
-        return []
-    manifest = copy.deepcopy(previous) if previous.get("status") in ("installed", "installing") else {
-        "version": 1, "files": {}, "profiles": {}, "source_added": False,
-    }
-    changes = []
-    notices = []
-
-    def queue(path, desired):
-        before = snapshot(path)
-        if before != desired:
-            changes.append((path, before, desired))
+        return
+    if previous.get("status") in ("installed", "installing"):
+        manifest = copy.deepcopy(previous)
+    else:
+        manifest = {"version": 1, "files": {}, "profiles": {}, "source_added": False}
+    notices = plan.notes
 
     def resource(path, desired):
-        current = snapshot(path)
+        current = plan.current(path)
         record = manifest["files"].get(str(path))
         before = record["before"] if record and current == record["installed"] else current
         manifest["files"][str(path)] = {"before": before, "installed": desired}
-        queue(path, desired)
+        plan.set(path, desired)
 
     def profile(path, kind, updates):
-        path = path.resolve()
-        text = path.read_text()
-        data = load_toml(text) if kind == "codex" else json.loads(text)
+        path = plan.follow(path)
+        text = plan.text(path)
+        data = codex_title.load_toml(text) if kind == "codex" else json.loads(text)
         records = manifest["profiles"].setdefault(str(path), {"kind": kind, "fields": {}})["fields"]
         grouped = {}
         for table, key, value in updates:
@@ -149,15 +106,29 @@ def configure(home, *, uninstall=False):
             grouped.setdefault(table, {})[key] = desired["value"] if desired["present"] else None
         if kind == "codex":
             for table, values in grouped.items():
-                text = patch_config(text, table, values)
+                current_table = data.get(table, {}) if table else data
+                changed = {}
+                for key, value in values.items():
+                    if value is None:
+                        if key in current_table:
+                            changed[key] = None
+                    elif (
+                        key not in current_table
+                        or type(current_table[key]) is not type(value)
+                        or current_table[key] != value
+                    ):
+                        changed[key] = value
+                if changed:
+                    text = codex_title.patch_config(text, table, changed)
         else:
             for key, value in grouped.get("", {}).items():
                 if value is None:
                     data.pop(key, None)
                 else:
                     data[key] = value
-            text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        queue(path, file_value(text.encode(), path.stat().st_mode & 0o777))
+            if json.dumps(json.loads(text), sort_keys=True) != json.dumps(data, sort_keys=True):
+                text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        plan.write_text(path, text)
 
     if uninstall:
         for name, record in manifest["profiles"].items():
@@ -167,18 +138,27 @@ def configure(home, *, uninstall=False):
                 ])
         for name, record in manifest["files"].items():
             path = Path(name)
-            if snapshot(path) == record["installed"]:
-                queue(path, record["before"])
+            if plan.current(path) == record["installed"]:
+                plan.set(path, record["before"])
             else:
                 notices.append(f"Preserved later edit: {path}")
         if manifest["source_added"]:
-            path = (home / ".tmux.conf").resolve()
+            path = plan.follow(home / ".tmux.conf")
             if path.is_file():
-                text = path.read_text()
-                queue(path, file_value(text.replace(SOURCE_BLOCK, "").encode(), path.stat().st_mode & 0o777))
+                text = plan.text(path).replace(SOURCE_BLOCK, "")
+                if not text and not manifest.get("source_existed", True):
+                    plan.set(path, {"kind": "absent"})
+                else:
+                    plan.write_text(path, text)
     else:
-        for path in sorted(home.glob(".codex*/config.toml")):
-            data = load_toml(path.read_text())
+        codex = sorted(home.glob(".codex*/config.toml")) if profiles is None else [
+            directory / "config.toml" for directory in profiles["codex"]
+        ]
+        for path in codex:
+            if not path.is_file():
+                notices.append(f"Profile not installed: {path}")
+                continue
+            data = codex_title.load_toml(plan.text(plan.follow(path)))
             if not known_callback(data.get("notify"), home):
                 notices.append(f"Preserved custom notify callback: {path}")
                 continue
@@ -194,8 +174,14 @@ def configure(home, *, uninstall=False):
                 ("tui", "notification_method", "bel"),
                 ("tui", "notification_condition", "always"),
             ])
-        for path in sorted(home.glob(".gemini/antigravity-cli*/settings.json")):
-            current = json.loads(path.read_text())
+        agy = sorted(home.glob(".gemini/antigravity-cli*/settings.json")) if profiles is None else [
+            directory / "settings.json" for directory in profiles["agy"]
+        ]
+        for path in agy:
+            if not path.is_file():
+                notices.append(f"Profile not installed: {path}")
+                continue
+            current = json.loads(plan.text(plan.follow(path)))
             profile(path, "agy", [("", "notifications", current.get("notifications", True))])
         for name, source in {
             "agent-notify.py": RUNTIME,
@@ -203,41 +189,41 @@ def configure(home, *, uninstall=False):
             "focus-iterm.applescript": ROOT / "iterm2_tmux_tree/focus-iterm.applescript",
         }.items():
             resource(home / ".config/tmux" / name, {"kind": "link", "target": str(source)})
-        tmux_config = (home / ".tmux.conf").resolve()
-        text = tmux_config.read_text() if tmux_config.exists() else ""
+        tmux_config = plan.follow(home / ".tmux.conf")
+        text = plan.text(tmux_config, "")
         if not source_is_present(text, home):
             manifest["source_added"] = True
-            mode = tmux_config.stat().st_mode & 0o777 if tmux_config.exists() else 0o600
-            queue(tmux_config, file_value((text + SOURCE_BLOCK).encode(), mode))
-        plist = plistlib.dumps({
-            "Label": EXPIRY_LABEL,
-            "ProgramArguments": [sys.executable, str(home / ".config/tmux/agent-notify.py"),
-                                 "expire", str(EXPIRY_MINUTES)],
-            "RunAtLoad": True,
-            "StartCalendarInterval": [{"Minute": minute} for minute in range(0, 60, EXPIRY_MINUTES)],
-        })
-        resource(home / "Library/LaunchAgents" / (EXPIRY_LABEL + ".plist"), file_value(plist))
+            manifest.setdefault("source_existed", tmux_config.exists())
+            plan.write_text(tmux_config, text + SOURCE_BLOCK)
+        plist_path = home / "Library/LaunchAgents" / (EXPIRY_LABEL + ".plist")
+        if sys.platform == "darwin" or plist_path.exists():
+            plist = plistlib.dumps({
+                "Label": EXPIRY_LABEL,
+                "ProgramArguments": [
+                    sys.executable,
+                    str(home / ".config/tmux/agent-notify.py"),
+                    "expire",
+                    str(EXPIRY_MINUTES),
+                ],
+                "RunAtLoad": True,
+                "StartCalendarInterval": [
+                    {"Minute": minute} for minute in range(0, 60, EXPIRY_MINUTES)
+                ],
+            })
+            resource(plist_path, file_value(plist))
 
-    # Check every file before mutation; restore previous files if any write fails.
-    for path, before, _ in changes:
-        if snapshot(path) != before:
-            raise ValueError(f"Configuration changed during planning: {path}")
-    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    applied = []
-    try:
-        manifest["status"] = "installing"
-        _write_text(state_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-        for path, before, desired in changes:
-            applied.append((path, before))
-            restore(path, desired)
-        manifest["status"] = "uninstalled" if uninstall else "installed"
-        _write_text(state_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-    except BaseException:
-        for path, before in reversed(applied):
-            restore(path, before)
-        restore(state_path, previous_state)
-        raise
-    return [f"{'Restored' if uninstall else 'Configured'}: {path}" for path, _, _ in changes] + notices
+    manifest["status"] = "uninstalled" if uninstall else "installed"
+    plan.write_json(state_path, manifest)
+
+
+def configure(home, *, uninstall=False):
+    """Compatibility API backed by the shared transaction engine."""
+    plan = Plan(home)
+    plan_configuration(plan, home, uninstall=uninstall)
+    changes = plan.changes
+    apply(plan, operation="notifications-uninstall" if uninstall else "notifications-install")
+    verb = "Restored" if uninstall else "Configured"
+    return [f"{verb}: {change.path}" for change in changes] + plan.notes
 
 
 def activate(home):
@@ -249,11 +235,21 @@ def activate(home):
             subprocess.run([tmux, "source-file", str(config)], check=True)
         else:
             # Fresh uninstall: do not leave callbacks pointing at a removed script.
-            for hook in ("alert-bell", "session-window-changed", "client-session-changed", "client-attached"):
-                value = subprocess.run([tmux, "show-hooks", "-g", hook], capture_output=True, text=True).stdout
+            hooks = (
+                "alert-bell",
+                "session-window-changed",
+                "client-session-changed",
+                "client-attached",
+            )
+            for hook in hooks:
+                value = subprocess.run(
+                    [tmux, "show-hooks", "-g", hook], capture_output=True, text=True
+                ).stdout
                 if "agent-notify.py" in value:
                     subprocess.run([tmux, "set-hook", "-gu", hook + "[90]"], check=True)
-            bindings = subprocess.run([tmux, "list-keys", "-T", "prefix"], capture_output=True, text=True).stdout
+            bindings = subprocess.run(
+                [tmux, "list-keys", "-T", "prefix"], capture_output=True, text=True
+            ).stdout
             for line in bindings.splitlines():
                 if "agent-notify.py" not in line and "@agent_notify_tree_format" not in line:
                     continue
@@ -263,19 +259,33 @@ def activate(home):
                     subprocess.run([tmux, "unbind-key", key], check=True)
                 elif key in ("s", "w"):
                     subprocess.run([tmux, "bind-key", key, "choose-tree", "-Z" + key], check=True)
-            right = subprocess.run([tmux, "show-options", "-gqv", "status-right"], capture_output=True, text=True).stdout
+            right = subprocess.run(
+                [tmux, "show-options", "-gqv", "status-right"],
+                capture_output=True,
+                text=True,
+            ).stdout
             if "@agent_notify_original_status_right" in right:
                 for option in ("status-right", "status-right-length"):
                     original = "@agent_notify_original_" + option.replace("-", "_")
-                    subprocess.run([tmux, "set-option", "-gF", option, "#{" + original + "}"], check=True)
-            for option in ("original_status_right", "original_status_right_length", "tree_format",
-                           "working_windows", "working_badge", "desktop", "terminal"):
+                    subprocess.run(
+                        [tmux, "set-option", "-gF", option, "#{" + original + "}"],
+                        check=True,
+                    )
+            for option in (
+                "original_status_right",
+                "original_status_right_length",
+                "tree_format",
+                "working_windows",
+                "working_badge",
+                "desktop",
+                "terminal",
+            ):
                 subprocess.run([tmux, "set-option", "-gu", "@agent_notify_" + option], check=True)
     if sys.platform == "darwin":
         domain = f"gui/{os.getuid()}"
         service = domain + "/" + EXPIRY_LABEL
-        loaded = subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
-        if loaded:
+        probe = subprocess.run(["launchctl", "print", service], capture_output=True)
+        if probe.returncode == 0:
             subprocess.run(["launchctl", "bootout", service], check=True)
         plist = home / "Library/LaunchAgents" / (EXPIRY_LABEL + ".plist")
         if plist.exists():
@@ -283,18 +293,24 @@ def activate(home):
 
 
 def main():
+    """Delegate notification installation commands to the unified configuration manager."""
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--install", action="store_true")
     action.add_argument("--uninstall", action="store_true")
+    action.add_argument("--check", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--skip-runtime", action="store_true", help="Do not reload tmux or launchd")
     args = parser.parse_args()
-    home = args.home.expanduser().resolve()
-    for message in configure(home, uninstall=args.uninstall):
-        print(message)
-    if not args.skip_runtime and home == Path.home():
-        activate(home)
+    command = "check" if args.check else "uninstall" if args.uninstall else "install"
+    options = ["--home", str(args.home), "--component", "notifications"]
+    if args.skip_runtime:
+        options.append("--skip-runtime")
+    options.append(command)
+    if args.dry_run and command != "check":
+        options.append("--dry-run")
+    raise SystemExit(manage.main(options))
 
 
 if __name__ == "__main__":

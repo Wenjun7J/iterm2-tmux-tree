@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from iterm2_tmux_tree import notification_setup as setup
+from iterm2_tmux_tree import installation, notification_setup as setup
 from iterm2_tmux_tree.codex_title import load_toml, patch_config
 
 
@@ -69,7 +69,7 @@ class NotificationSetup(unittest.TestCase):
         self.assertEqual(job["ProgramArguments"][1:], [str(self.compat / "agent-notify.py"), "expire", "10"])
         self.assertEqual(len(job["StartCalendarInterval"]), 6)
         self.assertEqual(len(list(self.plist.parent.glob("*.plist"))), 1)
-        state = setup.manifest_path(self.home)
+        state = installation.state_directory(self.home) / "notifications-install.json"
         original_backup = state.read_bytes()
         self.assertNotIn(b"synthetic-model", original_backup)
         self.assertNotIn(b"toolPermission", original_backup)
@@ -116,9 +116,9 @@ class NotificationSetup(unittest.TestCase):
         self.assertFalse(self.plist.exists())
 
     def test_file_failure_rolls_back_the_migration(self):
-        originals = {p: setup.snapshot(p) for p in (self.codex, self.agy, self.plist,
+        originals = {p: installation.snapshot(p) for p in (self.codex, self.agy, self.plist,
                      self.compat / "agent-notify.py", self.compat / "agent-notify.conf")}
-        original_restore = setup.restore
+        original_restore = installation.restore
         failed = False
 
         def fail_once(path, value):
@@ -128,11 +128,13 @@ class NotificationSetup(unittest.TestCase):
                 raise OSError("synthetic install failure")
             return original_restore(path, value)
 
-        with patch.object(setup, "restore", fail_once), self.assertRaisesRegex(OSError, "synthetic"):
+        with patch.object(installation, "restore", fail_once), self.assertRaisesRegex(OSError, "synthetic"):
             setup.configure(self.home)
         for path, original in originals.items():
-            self.assertEqual(setup.snapshot(path), original)
-        self.assertFalse(setup.manifest_path(self.home).exists())
+            self.assertEqual(installation.snapshot(path), original)
+        self.assertFalse(
+            (installation.state_directory(self.home) / "notifications-install.json").exists()
+        )
 
     def test_invalid_profile_is_rejected_before_links_are_changed(self):
         broken = self.home / ".codex4/config.toml"
