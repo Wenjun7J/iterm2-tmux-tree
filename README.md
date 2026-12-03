@@ -39,6 +39,8 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
 
 ## Installation
 
+Unified profile management, read-only checks, dry-runs and checkpoint recovery are documented in [Configuration management](docs/installation.md).
+
 1. Run the installer script from this repository:
 
    ```bash
@@ -49,7 +51,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
    `install.sh` performs four actions:
    - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
    - Symlinks `tmux_tree_autolaunch.py` into `~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py`.
-   - Configures native working-state titles for existing agy (`~/.gemini/antigravity-cli*/settings.json`) and Codex (`~/.codex*/config.toml`) profiles, preserving status lines, notification callbacks, permissions and other settings.
+   - Configures native working-state titles for the Codex and agy directories in `profiles.json`, preserving status lines, notification callbacks, permissions and other settings.
    - Installs notification callbacks and tmux hooks through the existing compatibility paths, and takes over the existing notification-expiry LaunchAgent. Custom third-party Codex callbacks are preserved.
 
 2. Enable iTerm2's Python API:
@@ -93,8 +95,7 @@ python3 /path/to/iterm2-tmux-tree/iterm2_tmux_tree/agy_title.py --install
 
 Existing agy processes may need to exit and resume after their current task to load the new
 configuration. No iTerm2 or sidebar restart is required. Keep this repository at its installed
-path. Profiles outside `antigravity-cli*` can set `title.command` to the same Python/script
-command manually.
+path. Add custom profile directories to `profiles.json`, or use `tmux_tree.py install --component agy --profile /path/to/profile`.
 
 Installation replaces an older `agent-dev` title command with this project's helper, while
 leaving its status line and notifications unchanged. The prior title setting is saved in
@@ -189,11 +190,15 @@ is replaced in place, avoiding duplicate jobs. Its implementation and installati
 owned by this project. Existing banners may retain old absolute click commands until they
 are viewed or expire; keep the old repository during this transition.
 
-Installation backs up only owned notification settings and compatibility resources under
+The notification ownership record stores only owned settings and compatibility resources in
 `~/.local/state/iterm2-tmux-tree/notifications-install.json` (respecting `XDG_STATE_HOME`).
-Plans are validated before writes, file-write failures roll back, and repeat installation is
-idempotent. Uninstallation restores prior notification settings while preserving later edits
-to other profile settings. A custom `notify` callback is skipped rather than overwritten.
+The unified manager additionally creates private operation checkpoints storing only reverse
+deltas for managed changes and SHA-256 fingerprints (never full copies of unrelated account
+settings or tokens), and prunes completed checkpoints beyond the 10 most recent runs. It
+validates the entire plan before writes and rolls back earlier components if a later step fails.
+Repeat installation is idempotent. Uninstallation restores prior notification settings while
+preserving later edits to other profile settings. A custom `notify` callback is skipped rather
+than overwritten.
 
 Use `--home /temporary/home --skip-runtime` for isolated installation checks. For a custom
 home, live tmux/launchd activation is always skipped. On the real macOS home, installation
@@ -240,8 +245,11 @@ generation and originating pane metadata.
 ## Architecture
 
 ```text
+tmux_tree.py                 Unified check/install/uninstall/restore/reload CLI
 tmux_tree_autolaunch.py      Thin iTerm2 AutoLaunch entrypoint
 iterm2_tmux_tree/
+├── installation.py          Shared read-only plans, checkpoints and transactional rollback
+├── manage.py                Profiles, AutoLaunch, iTerm2 preferences and lifecycle commands
 ├── models.py                Typed dataclasses for Pane, Window, Session, TreeSnapshot
 ├── parser.py                tmux format parser, ID normalizer, WORKING & ATTN rollup logic
 ├── agy_title.py             Native agy state -> terminal title, profile install/uninstall
