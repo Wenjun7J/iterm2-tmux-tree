@@ -257,6 +257,18 @@
       margin-bottom: 2px;
     }
 
+    .session-block.dragging {
+      opacity: 0.4;
+    }
+
+    .session-block.drop-before {
+      box-shadow: inset 0 2px 0 var(--accent);
+    }
+
+    .session-block.drop-after {
+      box-shadow: inset 0 -2px 0 var(--accent);
+    }
+
     .row {
       display: flex;
       align-items: center;
@@ -633,6 +645,7 @@
       let isPointerDown = false;
       let pointerDownTs = 0;
       let pendingSnapshotRender = false;
+      let draggedSessKey = null;
       let lastVisibleItems = []; // [{ key, kind, parentKey, expandable, expanded, target, shortcut }]
       let sse = null;
       let fallbackTimer = null;
@@ -797,6 +810,83 @@
         el.textContent = text;
         if (title) el.title = title;
         return el;
+      }
+
+      function sessionKey(sess) {
+        return `s:${sess.connection_id || ""}:${sess.session_id}`;
+      }
+
+      // Full session order with the dragged session moved before/after the target,
+      // or null when the drop would leave the order unchanged.
+      function reorderedSessions(targetKey, after) {
+        const sessions = (snapshot && snapshot.sessions) || [];
+        const from = sessions.findIndex((s) => sessionKey(s) === draggedSessKey);
+        if (from < 0 || targetKey === draggedSessKey) return null;
+        const next = sessions.slice();
+        const [moved] = next.splice(from, 1);
+        const targetIdx = next.findIndex((s) => sessionKey(s) === targetKey);
+        if (targetIdx < 0) return null;
+        next.splice(after ? targetIdx + 1 : targetIdx, 0, moved);
+        return next.every((s, i) => s === sessions[i]) ? null : next;
+      }
+
+      function isDropAfter(blockEl, clientY) {
+        const rect = blockEl.getBoundingClientRect();
+        return clientY > rect.top + rect.height / 2;
+      }
+
+      function showDropIndicator(blockEl, after) {
+        for (const el of document.querySelectorAll(".session-block.drop-before, .session-block.drop-after")) {
+          el.classList.remove("drop-before", "drop-after");
+        }
+        if (blockEl) blockEl.classList.add(after ? "drop-after" : "drop-before");
+      }
+
+      function onSessionDragEnd(sessBlock) {
+        draggedSessKey = null;
+        sessBlock.classList.remove("dragging");
+        showDropIndicator(null);
+        // WebKit may skip pointerup after a native drag; release here to flush deferred renders.
+        onPointerRelease();
+      }
+
+      function makeSessionDraggable(sessRow, sessBlock, sessKey) {
+        sessRow.draggable = true;
+        sessRow.addEventListener("dragstart", (e) => {
+          draggedSessKey = sessKey;
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", sessKey);
+          sessBlock.classList.add("dragging");
+        });
+        sessRow.addEventListener("dragend", () => onSessionDragEnd(sessBlock));
+      }
+
+      function makeSessionDropTarget(sessBlock, sessKey) {
+        sessBlock.addEventListener("dragover", (e) => {
+          if (!draggedSessKey) return;
+          e.preventDefault();
+          const after = isDropAfter(sessBlock, e.clientY);
+          const moves = reorderedSessions(sessKey, after) !== null;
+          e.dataTransfer.dropEffect = moves ? "move" : "none";
+          showDropIndicator(moves ? sessBlock : null, after);
+        });
+        sessBlock.addEventListener("drop", (e) => {
+          if (!draggedSessKey) return;
+          e.preventDefault();
+          const next = reorderedSessions(sessKey, isDropAfter(sessBlock, e.clientY));
+          showDropIndicator(null);
+          if (!next) return;
+          // Optimistic: re-rendered once the drag ends; the daemon broadcast confirms it.
+          snapshot.sessions = next;
+          pendingSnapshotRender = true;
+          sendAction({
+            action: "reorder_sessions",
+            sessions: next.map((s) => ({
+              connection_id: s.connection_id || null,
+              session_id: s.session_id,
+            })),
+          });
+        });
       }
 
       function makeActionBtn(label, title, onClick) {
@@ -964,7 +1054,7 @@
           const sessBlock = document.createElement("div");
           sessBlock.className = "session-block";
 
-          const sessKey = `s:${sess.connection_id || ""}:${sess.session_id}`;
+          const sessKey = sessionKey(sess);
           const sessCollapsed = !forceExpand && collapsedSet.has(sessKey);
           const activeWin =
             (sess.windows || []).find((w) => w.tmux_active) || (sess.windows || [])[0];
@@ -1074,6 +1164,9 @@
             );
             sessRow.appendChild(actions);
           }
+
+          if (!isEditingSession) makeSessionDraggable(sessRow, sessBlock, sessKey);
+          makeSessionDropTarget(sessBlock, sessKey);
 
           sessRow.addEventListener("click", () => {
             if (isEditingSession) return;
@@ -1363,6 +1456,11 @@
         return isPointerDown && Date.now() - pointerDownTs < 1500;
       }
 
+      // Re-rendering detaches rows, which would cancel an inline rename, click or drag.
+      function shouldDeferRender() {
+        return Boolean(editingTarget) || isPointerHeld() || draggedSessKey !== null;
+      }
+
       function applySnapshot(nextSnap) {
         if (nextSnap && nextSnap.version) {
           if (initialVersion === null) {
@@ -1373,7 +1471,7 @@
           }
         }
         snapshot = nextSnap;
-        if (editingTarget || isPointerHeld()) {
+        if (shouldDeferRender()) {
           pendingSnapshotRender = true;
           return;
         }
@@ -1422,7 +1520,7 @@
       function setAllSessionsCollapsed(collapseAll) {
         if (!snapshot) return;
         for (const sess of snapshot.sessions || []) {
-          const key = `s:${sess.connection_id || ""}:${sess.session_id}`;
+          const key = sessionKey(sess);
           if (collapseAll) localCollapsed.add(key);
           else localCollapsed.delete(key);
         }
@@ -1442,7 +1540,7 @@
         isPointerDown = false;
         pointerDownTs = 0;
         setTimeout(() => {
-          if (pendingSnapshotRender && !editingTarget && !isPointerHeld()) {
+          if (pendingSnapshotRender && !shouldDeferRender()) {
             pendingSnapshotRender = false;
             render();
           }

@@ -24,11 +24,14 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
     - `Ctrl+b w` — open `choose-tree` expanded windows view with `(0)`–`(9)` quick-jump indices
     - `Ctrl+b s` — open `choose-tree` collapsed sessions view
     - `Ctrl+b c` — create and focus a new tmux window in the active session (auto-hiding the previous tab)
-    - `Ctrl+b a` — jump immediately to the oldest unread `ATTN` window
+    - `Ctrl+b ,` — rename the active tmux window via a native iTerm2 input sheet
+    - `Ctrl+b $` — rename the active tmux session via a native iTerm2 input sheet
+    - `Ctrl+b a` — jump immediately to the oldest unread `ATTN` window (preferring unfocused windows over the current window; flashes a footer notice when none are pending)
     - `Ctrl+b A` — open `choose-tree` filtered to `ATTN` sessions/windows only
     - `Ctrl+b Ctrl+b` — forward a literal `Ctrl+b` (`\x02`) to the active terminal pane
-  - Click `^B:ON` in the Toolbelt footer to toggle `Ctrl+b` capture at any time, or optionally bind the registered `@iterm2.RPC` Script Functions (`tmux_tree_choose_windows()`, `tmux_tree_choose_sessions()`, `tmux_tree_new_window()`, `tmux_tree_next_attention()`, `tmux_tree_choose_attention()`) in **Settings → Keys → Key Bindings**.
-  - Inside choose-tree navigation: `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
+  - Click `^B:ON` in the Toolbelt footer to toggle `Ctrl+b` capture at any time, or optionally bind the registered `@iterm2.RPC` Script Functions (`tmux_tree_choose_windows()`, `tmux_tree_choose_sessions()`, `tmux_tree_new_window()`, `tmux_tree_rename_window()`, `tmux_tree_rename_session()`, `tmux_tree_next_attention()`, `tmux_tree_choose_attention()`) in **Settings → Keys → Key Bindings**.
+  - Inside choose-tree navigation: `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `s`/`w`/`A` switch views, `a` jump to next `ATTN`, `,`/`r`/`$` rename highlighted target, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
+- **Fixed Session Order with Drag-to-Reorder**: Sessions keep their position instead of jumping to the top when activated or when their status changes; new sessions are appended at the bottom. Drag a session row to move it — the order is stored per session in the tmux option `@tmux_tree_order`, so the sidebar, keyboard navigation and `0`–`9` shortcuts all follow it.
 - **Quick Tree Controls**: Search/filter input, `s`/`w` collapse/expand buttons, `All` / `Work` / `Attn` filter pills, show/hide native tabs (`◉`/`◎`), create new window (`+`), and inline rename (`✎`).
 
 ## Requirements

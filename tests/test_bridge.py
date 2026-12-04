@@ -145,19 +145,19 @@ def _sample_panes_output() -> str:
         [
             SEP.join(
                 (
-                    "$0", "main", "1", "", "@1", "1", "code", "1", "0", "0", "", "",
+                    "$0", "main", "1", "", "", "@1", "1", "code", "1", "0", "0", "", "",
                     "%1", "1", "1", "101", "zsh", "/Users/dev/app", "app",
                 )
             ),
             SEP.join(
                 (
-                    "$0", "main", "1", "", "@2", "2", "tests", "0", "0", "0", "", "",
+                    "$0", "main", "1", "", "", "@2", "2", "tests", "0", "0", "0", "", "",
                     "%2", "1", "1", "102", "pytest", "/Users/dev/app", "pytest",
                 )
             ),
             SEP.join(
                 (
-                    "$1", "other", "0", "1!", "@3", "1", "agent", "1", "1", "0",
+                    "$1", "other", "0", "1!", "", "@3", "1", "agent", "1", "1", "0",
                     '["agent-notify-x"]', "1700000010.0",
                     "%3", "1", "1", "103", "codex", "/Users/dev/other", "done",
                 )
@@ -260,6 +260,111 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ren["ok"])
         self.assertIn('rename-window -t @2 "my tests"', conn.commands)
 
+    async def test_reorder_sessions_writes_index_on_each_server(self) -> None:
+        local = FakeTmuxConnection(
+            "local", attached_session="$0", panes_output=""
+        )
+        ssh = FakeTmuxConnection(
+            "ssh-remote", attached_session="$0", panes_output=""
+        )
+        bridge = TmuxTreeBridge(
+            object(),
+            iterm2_module=FakeIterm2Module(FakeApp([]), [local, ssh]),
+        )
+
+        res = await bridge.reorder_sessions([
+            {"connection_id": "ssh-remote", "session_id": "$0"},
+            {"connection_id": "local", "session_id": "$1"},
+            {"connection_id": "local", "session_id": "0"},
+        ])
+
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            ssh.commands, ["set-option -t $0 @tmux_tree_order 0"]
+        )
+        self.assertEqual(
+            local.commands,
+            [
+                "set-option -t $1 @tmux_tree_order 1",
+                "set-option -t $0 @tmux_tree_order 2",
+            ],
+        )
+
+    async def test_reorder_sessions_rejects_bad_input_without_writing(
+        self,
+    ) -> None:
+        conn = FakeTmuxConnection(
+            "local", attached_session="$0", panes_output=""
+        )
+        bridge = TmuxTreeBridge(
+            object(), iterm2_module=FakeIterm2Module(FakeApp([]), [conn])
+        )
+        valid = {"connection_id": "local", "session_id": "$0"}
+
+        for sessions in (
+            None,
+            [],
+            [valid, "$1"],
+            [valid, {"connection_id": "local", "session_id": "bogus"}],
+            [valid, {"connection_id": "gone", "session_id": "$1"}],
+        ):
+            with self.subTest(sessions=sessions):
+                res = await bridge.reorder_sessions(sessions)
+                self.assertFalse(res["ok"])
+        self.assertEqual(conn.commands, [])
+
+    async def test_reorder_sessions_uses_local_cli_without_connection(
+        self,
+    ) -> None:
+        calls: List[List[str]] = []
+
+        async def local_run(args: List[str]) -> str:
+            calls.append(args)
+            return ""
+
+        bridge = TmuxTreeBridge(
+            object(),
+            iterm2_module=FakeIterm2Module(FakeApp([]), []),
+            local_run_fn=local_run,
+        )
+
+        res = await bridge.reorder_sessions(
+            [{"connection_id": None, "session_id": "$3"}]
+        )
+
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            calls, [["set-option", "-t", "$3", "@tmux_tree_order", "0"]]
+        )
+
+    async def test_combined_snapshot_interleaves_servers_by_stored_order(
+        self,
+    ) -> None:
+        def panes(name: str, order: str) -> str:
+            return SEP.join((
+                "$0", name, "1", "", order, "@1", "1", "win", "1", "0", "0",
+                "", "", "%1", "1", "1", "101", "zsh", "/tmp", name,
+            ))
+
+        local = FakeTmuxConnection(
+            "local", attached_session="$0",
+            panes_output=panes("local", "1"), server_pid="111",
+        )
+        ssh = FakeTmuxConnection(
+            "ssh-remote", attached_session="$0",
+            panes_output=panes("remote", "0"), server_pid="222",
+        )
+        bridge = TmuxTreeBridge(
+            object(),
+            iterm2_module=FakeIterm2Module(FakeApp([]), [local, ssh]),
+        )
+
+        snap = await bridge.collect_snapshot()
+
+        self.assertEqual(
+            [s.name for s in snap.sessions], ["remote", "local"]
+        )
+
     async def test_hex_encoders_and_single_window_pinning_on_switch(self) -> None:
         aff = encode_iterm_affinities(["@94", "@213"], "pty-HOST-WIN")
         self.assertTrue(aff.startswith("a_"))
@@ -352,13 +457,13 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         app = FakeApp([host_win, ssh_win])
         local_panes = SEP.join(
             (
-                "$0", "local-sess", "1", "", "@7", "1", "local-win", "1", "0", "0", "", "",
+                "$0", "local-sess", "1", "", "", "@7", "1", "local-win", "1", "0", "0", "", "",
                 "%7", "1", "1", "201", "zsh", "/Users/dev", "local",
             )
         )
         ssh_panes = SEP.join(
             (
-                "$0", "ssh-sess", "1", "", "@7", "1", "ssh-win", "1", "0", "0", "", "",
+                "$0", "ssh-sess", "1", "", "", "@7", "1", "ssh-win", "1", "0", "0", "", "",
                 "%7", "1", "1", "301", "zsh", "/home/dev", "remote",
             )
         )
@@ -502,14 +607,14 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
                 # (bell_flag=0, notify_groups="").
                 SEP.join(
                     (
-                        "$0", "main", "1", "", "@1", "1", "agy", "1", "0", "0", "", "100.0",
+                        "$0", "main", "1", "", "", "@1", "1", "agy", "1", "0", "0", "", "100.0",
                         "%1", "1", "1", "101", "agy", "/Users/dev/app", "[?] agy",
                     )
                 ),
                 # Unfocused window @2: newer unread bell at 500.0.
                 SEP.join(
                     (
-                        "$0", "main", "1", "", "@2", "2", "codex-new", "0", "1", "0",
+                        "$0", "main", "1", "", "", "@2", "2", "codex-new", "0", "1", "0",
                         '["agent-notify-2"]', "500.0",
                         "%2", "1", "1", "102", "codex", "/Users/dev/app", "codex | Ready",
                     )
@@ -517,7 +622,7 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
                 # Unfocused window @3: older unread bell at 300.0 (should win).
                 SEP.join(
                     (
-                        "$0", "main", "1", "", "@3", "3", "codex-old", "0", "1", "0",
+                        "$0", "main", "1", "", "", "@3", "3", "codex-old", "0", "1", "0",
                         '["agent-notify-3"]', "300.0",
                         "%3", "1", "1", "103", "codex", "/Users/dev/app", "codex | Ready",
                     )
@@ -555,7 +660,7 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         panes_output = SEP.join(
             (
-                "$0", "agy", "1", "", "@1", "1", "agy", "1", "0", "0",
+                "$0", "agy", "1", "", "", "@1", "1", "agy", "1", "0", "0",
                 '["agent-notify-213"]', "1796906255.226",
                 "%1", "1", "1", "101", "agy", "/Users/dev", "⠋ agy · Task",
             )

@@ -14,11 +14,15 @@ from .models import NodeStatus, PaneNode, SessionNode, TreeSnapshot, WindowNode
 # Printable ASCII sentinel identical in subprocess argv and tmux -CC control mode.
 SEP = "<:SEP:>"
 
+# Session user option holding the sidebar position chosen by dragging.
+SESSION_ORDER_OPTION = "@tmux_tree_order"
+
 LIST_PANES_FIELDS: Tuple[str, ...] = (
     "#{session_id}",
     "#{session_name}",
     "#{session_attached}",
     "#{session_alerts}",
+    "#{" + SESSION_ORDER_OPTION + "}",
     "#{window_id}",
     "#{window_index}",
     "#{window_name}",
@@ -172,6 +176,27 @@ def parse_int(value: str, default: int = 0) -> int:
         return int(value.strip())
     except (ValueError, AttributeError):
         return default
+
+
+def parse_sort_order(value: str) -> Optional[int]:
+    """Parse `@tmux_tree_order`; None when unset or not a non-negative int."""
+    text = value.strip()
+    return int(text) if text.isdecimal() else None
+
+
+def session_sort_key(session: SessionNode) -> Tuple[bool, int, int, str]:
+    """Return the key that keeps sessions at fixed, user-chosen positions.
+
+    Sessions placed by dragging come first, in their stored order. The rest
+    follow in tmux creation order (numeric session ID), so a new session is
+    appended at the end. Activation and status never move a session.
+    """
+    return (
+        session.sort_order is None,
+        session.sort_order or 0,
+        parse_int(session.session_id.lstrip("$")),
+        session.session_id,
+    )
 
 
 def parse_float(value: str, default: float = 0.0) -> float:
@@ -335,6 +360,7 @@ def build_tree_snapshot(
             session_name,
             raw_session_attached,
             session_alerts,
+            raw_session_order,
             raw_window_id,
             raw_window_index,
             window_name,
@@ -370,6 +396,7 @@ def build_tree_snapshot(
                 iterm_attached=is_iterm_attached,
                 connection_id=sess_conn_id,
                 alerts=session_alerts.strip(),
+                sort_order=parse_sort_order(raw_session_order),
             )
             sessions_by_id[session_id] = session_node
 
@@ -507,17 +534,7 @@ def build_tree_snapshot(
         if sess_working > 0:
             working_sessions += 1
 
-    # Prioritize attached sessions first, then attention, then working, then natural name.
-    ordered_sessions.sort(
-        key=lambda s: (
-            not s.iterm_attached,
-            not s.attached,
-            s.attention_count == 0,
-            s.working_count == 0,
-            s.name.lower(),
-            s.session_id,
-        )
-    )
+    ordered_sessions.sort(key=session_sort_key)
 
     conn_ids = sorted({cid for cid in attached_map.values() if cid})
     if not conn_ids and connection_id:

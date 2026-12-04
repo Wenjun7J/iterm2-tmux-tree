@@ -216,6 +216,8 @@ async def run_daemon(connection: Any) -> None:
                     target_id=str(payload.get("target_id", "")),
                     new_name=str(payload.get("new_name", "")),
                 )
+            elif action == "reorder_sessions":
+                result = await bridge.reorder_sessions(payload.get("sessions"))
             elif action == "next_attention":
                 nav.close_nav()
                 await keyboard.sync_filter_state()

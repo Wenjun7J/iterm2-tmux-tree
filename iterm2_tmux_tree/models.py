@@ -71,6 +71,7 @@ class SessionNode:
     iterm_attached: bool = False
     connection_id: Optional[str] = None
     alerts: str = ""
+    sort_order: Optional[int] = None
     status: str = NodeStatus.IDLE.value
     working_count: int = 0
     attention_count: int = 0

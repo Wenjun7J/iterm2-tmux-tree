@@ -23,6 +23,7 @@ def _make_pane_line(
     session_name: str = "dev",
     session_attached: str = "1",
     session_alerts: str = "",
+    session_order: str = "",
     window_id: str = "@1",
     window_index: str = "1",
     window_name: str = "editor",
@@ -45,6 +46,7 @@ def _make_pane_line(
             session_name,
             session_attached,
             session_alerts,
+            session_order,
             window_id,
             window_index,
             window_name,
@@ -215,6 +217,40 @@ class TestParser(unittest.TestCase):
         self.assertEqual(ops_sess.name, "ops")
         self.assertFalse(ops_sess.iterm_attached)
         self.assertEqual(ops_sess.status, NodeStatus.IDLE.value)
+
+    def test_sessions_without_stored_order_keep_creation_order(self) -> None:
+        lines = [
+            _make_pane_line(
+                session_id="$10", session_name="alpha", session_attached="1",
+                window_id="@10", pane_id="%10", command="pytest",
+            ),
+            _make_pane_line(
+                session_id="$2", session_name="zeta", session_attached="0",
+                window_id="@2", pane_id="%2", window_bell="1",
+            ),
+        ]
+        snap = build_tree_snapshot(
+            lines, source="tmux-cc", connection_id="local",
+            attached_session_map={"$10": "local"}, now=1.0,
+        )
+        # Attachment, work, attention and name no longer move a session.
+        self.assertEqual(
+            [s.session_id for s in snap.sessions], ["$2", "$10"]
+        )
+
+    def test_stored_session_order_comes_first(self) -> None:
+        lines = [
+            _make_pane_line(
+                session_id=f"${index}", window_id=f"@{index}",
+                pane_id=f"%{index}", session_order=order,
+            )
+            for index, order in enumerate(("2", "0", "", "x"))
+        ]
+        snap = build_tree_snapshot(lines, source="local-cli", now=1.0)
+        self.assertEqual(
+            [(s.session_id, s.sort_order) for s in snap.sessions],
+            [("$1", 0), ("$0", 2), ("$2", None), ("$3", None)],
+        )
 
     def test_pane_title_with_delimiter_does_not_break_parsing(self) -> None:
         line = _make_pane_line(

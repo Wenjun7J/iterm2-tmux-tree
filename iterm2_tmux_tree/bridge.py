@@ -15,10 +15,12 @@ from .notification_ipc import SERVER_ID_OPTION, server_id_args, valid_server_id
 from .parser import (
     LIST_PANES_FORMAT,
     SEP,
+    SESSION_ORDER_OPTION,
     build_tree_snapshot,
     normalize_pane_id,
     normalize_session_id,
     normalize_window_id,
+    session_sort_key,
 )
 
 try:
@@ -401,16 +403,7 @@ class TmuxTreeBridge:
             attention_sessions += sub.attention_sessions
             total_attention_windows += sub.total_attention_windows
 
-        combined_sessions.sort(
-            key=lambda s: (
-                not s.iterm_attached,
-                not s.attached,
-                s.attention_count == 0,
-                s.working_count == 0,
-                s.name.lower(),
-                s.session_id,
-            )
-        )
+        combined_sessions.sort(key=session_sort_key)
 
         msg = "; ".join(errors) if errors and not combined_sessions else ""
         return TreeSnapshot(
@@ -1314,6 +1307,45 @@ class TmuxTreeBridge:
         res = await self._local_run_fn([subcmd, "-t", norm_target, clean_name])
         if res is None:
             return {"ok": False, "error": f"Failed to run {subcmd}."}
+        return {"ok": True}
+
+    async def reorder_sessions(self, sessions: object) -> Dict[str, Any]:
+        """Store a user-chosen session order as `@tmux_tree_order` options.
+
+        Args:
+            sessions: The full desired order, as a list of
+                `{"connection_id": ..., "session_id": ...}` dicts. Each
+                session's list index is written to its own tmux server, so
+                sessions from several servers can interleave.
+        """
+        if not isinstance(sessions, list) or not sessions:
+            return {"ok": False, "error": "sessions must be a non-empty list."}
+
+        # Resolve every target first so a bad entry changes nothing.
+        targets: List[Tuple[Optional[Any], str]] = []
+        for entry in sessions:
+            if not isinstance(entry, dict):
+                return {"ok": False, "error": f"Invalid session entry: {entry}"}
+            session_id = normalize_session_id(entry.get("session_id"))
+            if session_id is None:
+                return {"ok": False, "error": f"Invalid session entry: {entry}"}
+            connection_id = entry.get("connection_id")
+            conn = await self._find_connection(connection_id)
+            if connection_id and conn is None:
+                return {
+                    "ok": False,
+                    "error": "Target tmux connection is no longer available.",
+                }
+            targets.append((conn, session_id))
+
+        for index, (conn, session_id) in enumerate(targets):
+            args = ["set-option", "-t", session_id, SESSION_ORDER_OPTION,
+                    str(index)]
+            if await self._run_tmux_cmd(args, tmux_conn=conn) is None:
+                return {
+                    "ok": False,
+                    "error": f"Failed to store the order of {session_id}.",
+                }
         return {"ok": True}
 
     async def jump_next_attention(self) -> Dict[str, Any]:
