@@ -17,12 +17,14 @@ async def _raw_http_request(
     path: str,
     body: bytes = b"",
     extra_headers: str = "",
+    host_header: str | None = None,
 ) -> tuple[int, str, bytes]:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
+        host = host_header if host_header is not None else f"127.0.0.1:{port}"
         req = (
             f"{method} {path} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{port}\r\n"
+            f"Host: {host}\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"{extra_headers}"
             "Connection: close\r\n"
@@ -56,18 +58,59 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.server.stop()
 
-    async def test_index_and_tree_endpoints(self) -> None:
+    def _auth_header(self) -> str:
+        return f"X-Tmux-Tree-Token: {self.server.ui_token}\r\n"
+
+    async def test_index_health_and_tree_endpoints(self) -> None:
+        self.assertEqual(
+            self.server.url, f"http://127.0.0.1:{self.server.port}/?token={self.server.ui_token}"
+        )
         code, headers, body = await _raw_http_request(self.server.port, "GET", "/")
         self.assertEqual(code, 200)
         self.assertIn("text/html", headers)
         self.assertIn(b"Tmux Tree", body)
+        self.assertIn(b'name="referrer" content="no-referrer"', body)
+        self.assertIn(b"X-Tmux-Tree-Token", body)
 
-        self.server.update_state({"source": "tmux-cc", "total_sessions": 2, "sessions": []})
-        code2, _, body2 = await _raw_http_request(self.server.port, "GET", "/api/tree")
+        self.server.update_state(
+            {"source": "tmux-cc", "version": "0.2.17", "total_sessions": 2, "sessions": [{"name": "secret"}]}
+        )
+        health_code, _, health_body = await _raw_http_request(self.server.port, "GET", "/api/health")
+        self.assertEqual(health_code, 200)
+        health_data = json.loads(health_body.decode("utf-8"))
+        self.assertEqual(health_data, {"ok": True, "version": "0.2.17"})
+
+        code2, _, body2 = await _raw_http_request(
+            self.server.port,
+            "GET",
+            "/api/tree",
+            extra_headers=self._auth_header(),
+        )
         self.assertEqual(code2, 200)
         data = json.loads(body2.decode("utf-8"))
         self.assertEqual(data["source"], "tmux-cc")
         self.assertEqual(data["total_sessions"], 2)
+
+        unauth_tree, _, _ = await _raw_http_request(self.server.port, "GET", "/api/tree")
+        self.assertEqual(unauth_tree, 403)
+
+    async def test_rejects_dns_rebinding_host_headers(self) -> None:
+        for method, path in (
+            ("GET", "/"),
+            ("GET", "/api/health"),
+            ("GET", f"/api/tree?token={self.server.ui_token}"),
+            ("GET", f"/api/events?token={self.server.ui_token}"),
+            ("POST", "/api/action"),
+        ):
+            code, _, _ = await _raw_http_request(
+                self.server.port,
+                method,
+                path,
+                body=b'{"action":"refresh"}' if method == "POST" else b"",
+                extra_headers=self._auth_header(),
+                host_header="attacker.invalid",
+            )
+            self.assertEqual(code, 403, f"Expected 403 for {method} {path} with invalid Host")
 
     async def test_index_html_avoids_focus_rerender_click_trap(self) -> None:
         code, _headers, body = await _raw_http_request(self.server.port, "GET", "/")
@@ -97,7 +140,7 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
             "POST",
             "/api/action?_=42",
             body=payload,
-            extra_headers="Content-Type: application/json\r\n",
+            extra_headers="Content-Type: application/json\r\n" + self._auth_header(),
         )
         self.assertEqual(post_code, 200)
         self.assertEqual(json.loads(post_body.decode("utf-8"))["echo"], "activate")
@@ -105,40 +148,84 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
 
     async def test_action_post_and_validation(self) -> None:
         payload = json.dumps({"action": "activate", "session_id": "$0"}).encode("utf-8")
+        exact_origin = f"Origin: http://127.0.0.1:{self.server.port}\r\n"
         code, _, body = await _raw_http_request(
+            self.server.port,
+            "POST",
+            "/api/action",
+            body=payload,
+            extra_headers="Content-Type: application/json\r\n" + exact_origin + self._auth_header(),
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body.decode("utf-8"))["echo"], "activate")
+        self.assertEqual(len(self.received_actions), 1)
+
+        # Reject missing token even when Origin is absent.
+        no_token_code, _, _ = await _raw_http_request(
             self.server.port,
             "POST",
             "/api/action",
             body=payload,
             extra_headers="Content-Type: application/json\r\n",
         )
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body.decode("utf-8"))["echo"], "activate")
-        self.assertEqual(len(self.received_actions), 1)
+        self.assertEqual(no_token_code, 403)
 
-        # Reject invalid JSON.
-        bad_code, _, _ = await _raw_http_request(
-            self.server.port, "POST", "/api/action", body=b"{bad-json"
+        # Reject query token on POST /api/action (header required).
+        query_only_code, _, _ = await _raw_http_request(
+            self.server.port,
+            "POST",
+            f"/api/action?token={self.server.ui_token}",
+            body=payload,
+            extra_headers="Content-Type: application/json\r\n",
         )
-        self.assertEqual(bad_code, 400)
+        self.assertEqual(query_only_code, 403)
 
-        # Reject non-localhost Origin header.
-        forbid_code, _, _ = await _raw_http_request(
+        # Reject wrong token.
+        wrong_token_code, _, _ = await _raw_http_request(
             self.server.port,
             "POST",
             "/api/action",
             body=payload,
-            extra_headers="Origin: https://evil.example\r\n",
+            extra_headers="Content-Type: application/json\r\nX-Tmux-Tree-Token: deadbeef\r\n",
         )
-        self.assertEqual(forbid_code, 403)
+        self.assertEqual(wrong_token_code, 403)
 
-    async def test_sse_stream_pushes_initial_and_updated_state(self) -> None:
+        # Reject invalid JSON (when authenticated).
+        bad_code, _, _ = await _raw_http_request(
+            self.server.port,
+            "POST",
+            "/api/action",
+            body=b"{bad-json",
+            extra_headers=self._auth_header(),
+        )
+        self.assertEqual(bad_code, 400)
+
+        # Reject non-exact Origin headers (remote host, other loopback port, localhost alias).
+        for bad_origin in (
+            "https://evil.example",
+            "http://127.0.0.1:9999",
+            f"http://localhost:{self.server.port}",
+        ):
+            forbid_code, _, _ = await _raw_http_request(
+                self.server.port,
+                "POST",
+                "/api/action",
+                body=payload,
+                extra_headers=f"Origin: {bad_origin}\r\n" + self._auth_header(),
+            )
+            self.assertEqual(forbid_code, 403, f"Expected 403 for Origin {bad_origin}")
+
+    async def test_sse_stream_requires_token_and_pushes_updates(self) -> None:
+        unauth_code, _, _ = await _raw_http_request(self.server.port, "GET", "/api/events")
+        self.assertEqual(unauth_code, 403)
+
         reader, writer = await asyncio.open_connection("127.0.0.1", self.server.port)
         try:
             writer.write(
-                f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{self.server.port}\r\n\r\n".encode(
-                    "ascii"
-                )
+                (
+                    f"GET /api/events?token={self.server.ui_token} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.server.port}\r\n\r\n"
+                ).encode("ascii")
             )
             await writer.drain()
 
@@ -155,6 +242,39 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def test_stop_terminates_stuck_sse_clients_promptly(self) -> None:
+        _reader, writer = await asyncio.open_connection("127.0.0.1", self.server.port)
+        try:
+            writer.write(
+                (
+                    f"GET /api/events?token={self.server.ui_token} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.server.port}\r\n\r\n"
+                ).encode("ascii")
+            )
+            await writer.drain()
+
+            # Wait until the server registers the SSE subscriber.
+            for _ in range(50):
+                if self.server._sse_writers:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(self.server._sse_writers)
+
+            # Flood broadcasts without reading from the client socket so queue & buffers fill.
+            big_blob = "x" * 262144
+            for i in range(12):
+                self.server.update_state({"source": "tmux-cc", "seq": i, "blob": big_blob})
+            await asyncio.sleep(0.05)
+
+            await asyncio.wait_for(self.server.stop(), timeout=1.0)
+            self.assertFalse(self.server._sse_writers)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

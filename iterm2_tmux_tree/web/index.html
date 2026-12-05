@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
   <title>Tmux Tree</title>
   <style>
     :root {
@@ -641,6 +642,7 @@
   <script>
     (function () {
       const STORAGE_KEY = "iterm2_tmux_tree_collapsed_v2";
+      const UI_TOKEN = new URLSearchParams(window.location.search).get("token") || "";
       let snapshot = null;
       let initialVersion = null;
       let statusFilter = "all"; // "all" | "working" | "attention"
@@ -697,7 +699,10 @@
           // Unique query string avoids WebKit HTTP/1.1 POST serialization behind unrelated actions.
           const res = await fetch(`/api/action?_=${++actionSeq}`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "X-Tmux-Tree-Token": UI_TOKEN,
+            },
             body: JSON.stringify(payload),
             signal: controller.signal,
           });
@@ -1541,7 +1546,10 @@
 
       async function fetchTreeOnce() {
         try {
-          const res = await fetch("/api/tree", { cache: "no-store" });
+          const res = await fetch("/api/tree", {
+            cache: "no-store",
+            headers: { "X-Tmux-Tree-Token": UI_TOKEN },
+          });
           if (!res.ok) return;
           applySnapshot(await res.json());
         } catch (_) {}
@@ -1553,7 +1561,7 @@
           sse = null;
         }
         try {
-          sse = new EventSource("/api/events");
+          sse = new EventSource(`/api/events?token=${encodeURIComponent(UI_TOKEN)}`);
           sse.onmessage = (ev) => {
             try {
               applySnapshot(JSON.parse(ev.data));
