@@ -77,6 +77,32 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"pendingSnapshotRender", body)
         self.assertIn(b"isPointerHeld", body)
 
+    async def test_index_html_uses_private_session_drag_mime_type(self) -> None:
+        code, _headers, body = await _raw_http_request(self.server.port, "GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"application/x-tmux-tree-session", body)
+        self.assertNotIn(b'setData("text/plain"', body)
+        self.assertNotIn(b"setData('text/plain'", body)
+
+    async def test_index_html_coalesces_activate_clicks_and_supports_action_query(self) -> None:
+        code, _headers, body = await _raw_http_request(self.server.port, "GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"queuedActivateTarget", body)
+        self.assertIn(b"AbortController", body)
+        self.assertIn(b"clearStaleDragState", body)
+
+        payload = json.dumps({"action": "activate", "window_id": "@2"}).encode("utf-8")
+        post_code, _, post_body = await _raw_http_request(
+            self.server.port,
+            "POST",
+            "/api/action?_=42",
+            body=payload,
+            extra_headers="Content-Type: application/json\r\n",
+        )
+        self.assertEqual(post_code, 200)
+        self.assertEqual(json.loads(post_body.decode("utf-8"))["echo"], "activate")
+        self.assertEqual(self.received_actions[-1]["window_id"], "@2")
+
     async def test_action_post_and_validation(self) -> None:
         payload = json.dumps({"action": "activate", "session_id": "$0"}).encode("utf-8")
         code, _, body = await _raw_http_request(

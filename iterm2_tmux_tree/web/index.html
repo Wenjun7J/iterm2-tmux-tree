@@ -299,6 +299,11 @@
       background: var(--accent);
     }
 
+    .row.activating {
+      background: var(--bg-hover);
+      box-shadow: inset 2px 0 0 var(--accent);
+    }
+
     .row.session-row {
       height: 21px;
       font-weight: 600;
@@ -649,8 +654,13 @@
       let lastVisibleItems = []; // [{ key, kind, parentKey, expandable, expanded, target, shortcut }]
       let sse = null;
       let fallbackTimer = null;
+      const ACTION_TIMEOUT_MS = 8000;
+      let actionSeq = 0;
       let lastActivateKey = "";
       let lastActivateTs = 0;
+      let activateInFlight = false;
+      let queuedActivateTarget = null;
+      let activatingRowKey = null;
 
       function loadCollapsed() {
         try {
@@ -681,11 +691,15 @@
 
       async function sendAction(payload) {
         errorToast = "";
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ACTION_TIMEOUT_MS);
         try {
-          const res = await fetch("/api/action", {
+          // Unique query string avoids WebKit HTTP/1.1 POST serialization behind unrelated actions.
+          const res = await fetch(`/api/action?_=${++actionSeq}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
+            signal: controller.signal,
           });
           const data = await res.json();
           if (!data.ok && data.error) {
@@ -694,13 +708,49 @@
           }
           return data;
         } catch (err) {
-          errorToast = String(err);
+          const msg =
+            err && err.name === "AbortError"
+              ? "Request timed out. Retrying on next click."
+              : String(err);
+          errorToast = msg;
           render();
-          return { ok: false, error: String(err) };
+          return { ok: false, error: msg };
+        } finally {
+          clearTimeout(timer);
         }
       }
 
-      function sendActivate(target) {
+      function setActivatingRow(rowKey) {
+        activatingRowKey = rowKey || null;
+        for (const el of document.querySelectorAll(".row.activating")) {
+          el.classList.remove("activating");
+        }
+        if (activatingRowKey) {
+          const targetEl = document.querySelector(
+            `[data-row-key="${CSS.escape(activatingRowKey)}"]`
+          );
+          if (targetEl) targetEl.classList.add("activating");
+        }
+      }
+
+      async function drainActivateQueue(initialTarget) {
+        activateInFlight = true;
+        let nextTarget = initialTarget;
+        let lastResult = { ok: true };
+        try {
+          while (nextTarget) {
+            queuedActivateTarget = null;
+            lastResult = await sendAction({ action: "activate", ...nextTarget });
+            nextTarget = queuedActivateTarget;
+          }
+          return lastResult;
+        } finally {
+          activateInFlight = false;
+          setActivatingRow(null);
+        }
+      }
+
+      function sendActivate(target, rowKey) {
         const key = `${target.connection_id || ""}:${target.session_id || ""}:${target.window_id || ""}:${target.pane_id || ""}`;
         const now = Date.now();
         if (key === lastActivateKey && now - lastActivateTs < 350) {
@@ -708,7 +758,13 @@
         }
         lastActivateKey = key;
         lastActivateTs = now;
-        return sendAction({ action: "activate", ...target });
+        setActivatingRow(rowKey || null);
+        // Single-slot latest-wins queue: while a switch is in flight, keep only the newest click.
+        if (activateInFlight) {
+          queuedActivateTarget = target;
+          return Promise.resolve({ ok: true, queued: true });
+        }
+        return drainActivateQueue(target);
       }
 
       function blurActiveControl() {
@@ -855,7 +911,8 @@
         sessRow.addEventListener("dragstart", (e) => {
           draggedSessKey = sessKey;
           e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", sessKey);
+          // Private MIME type prevents iTerm2 terminal panes from pasting the session key on stray drops.
+          e.dataTransfer.setData("application/x-tmux-tree-session", sessKey);
           sessBlock.classList.add("dragging");
         });
         sessRow.addEventListener("dragend", () => onSessionDragEnd(sessBlock));
@@ -1081,6 +1138,7 @@
           if (sess.attention_count > 0) sessRow.classList.add("has-attn");
           if (sess.working_count > 0) sessRow.classList.add("has-work");
           if (activeCursorKey === sessKey) sessRow.classList.add("nav-cursor");
+          if (activatingRowKey === sessKey) sessRow.classList.add("activating");
           sessRow.title = `Session ${sess.name} (${sess.session_id}) · ${(sess.windows || []).length} win`;
 
           if (showShortcuts && sessShortcut !== null) {
@@ -1176,7 +1234,7 @@
               session_id: sess.session_id,
               window_id: activeWin ? activeWin.window_id : null,
               pane_id: null,
-            });
+            }, sessKey);
           });
 
           sessBlock.appendChild(sessRow);
@@ -1215,6 +1273,7 @@
               winRow.dataset.rowKey = winKey;
               if (winFocused && (!multiPane || winCollapsed)) winRow.classList.add("focused");
               if (activeCursorKey === winKey) winRow.classList.add("nav-cursor");
+              if (activatingRowKey === winKey) winRow.classList.add("activating");
 
               const winTooltip = [
                 `Window ${win.window_index}: ${win.name} (${win.window_id})`,
@@ -1348,7 +1407,7 @@
                   session_id: sess.session_id,
                   window_id: win.window_id,
                   pane_id: solePane ? solePane.pane_id : null,
-                });
+                }, winKey);
               });
 
               sessBlock.appendChild(winRow);
@@ -1381,6 +1440,7 @@
                   paneRow.dataset.rowKey = paneKey;
                   if (pane.iterm_focused) paneRow.classList.add("focused");
                   if (activeCursorKey === paneKey) paneRow.classList.add("nav-cursor");
+                  if (activatingRowKey === paneKey) paneRow.classList.add("activating");
                   paneRow.title = [
                     `Pane ${pane.pane_id} (${pane.command || "shell"})`,
                     pane.path ? `Path: ${pane.path}` : "",
@@ -1432,7 +1492,7 @@
                       session_id: sess.session_id,
                       window_id: win.window_id,
                       pane_id: pane.pane_id,
-                    });
+                    }, paneKey);
                   });
 
                   sessBlock.appendChild(paneRow);
@@ -1529,8 +1589,18 @@
         render();
       }
 
+      function clearStaleDragState() {
+        if (draggedSessKey === null) return;
+        draggedSessKey = null;
+        for (const el of document.querySelectorAll(".session-block.dragging")) {
+          el.classList.remove("dragging");
+        }
+        showDropIndicator(null);
+      }
+
       // Defer SSE re-renders while a pointer press is active so DOM nodes are never detached mid-click.
       function onPointerPress() {
+        clearStaleDragState();
         isPointerDown = true;
         pointerDownTs = Date.now();
       }
@@ -1553,6 +1623,12 @@
       window.addEventListener("pointercancel", onPointerRelease, true);
       window.addEventListener("mouseup", onPointerRelease, true);
       window.addEventListener("blur", onPointerRelease);
+      window.addEventListener("dragend", () => {
+        if (draggedSessKey !== null) {
+          clearStaleDragState();
+          onPointerRelease();
+        }
+      }, true);
 
       document.addEventListener("keydown", (e) => {
         if (editingTarget) return;
@@ -1584,7 +1660,7 @@
           const targetItem =
             lastVisibleItems.find((it) => it.kind !== "session") || lastVisibleItems[0];
           blurActiveControl();
-          sendAction({ action: "activate", ...targetItem.target });
+          sendActivate(targetItem.target, targetItem.key);
         }
       });
 

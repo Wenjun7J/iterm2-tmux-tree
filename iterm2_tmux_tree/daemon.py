@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import logging.handlers
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 from . import __version__
 from .bridge import TmuxTreeBridge
@@ -113,6 +114,33 @@ def _snapshot_fingerprint(payload: Dict[str, Any]) -> str:
     return json.dumps(stable, sort_keys=True, separators=(",", ":"))
 
 
+class _RefreshCoordinator:
+    """Coordinates background polling so interactive user actions get priority."""
+
+    def __init__(self) -> None:
+        self.refresh_event = asyncio.Event()
+        self.actions_in_flight: int = 0
+        self.force_refresh_pending: bool = False
+
+    @contextmanager
+    def action_scope(self) -> Iterator[None]:
+        self.actions_in_flight += 1
+        try:
+            yield
+        finally:
+            self.actions_in_flight = max(0, self.actions_in_flight - 1)
+
+    def schedule_refresh(self, *, force_broadcast: bool = True) -> None:
+        if force_broadcast:
+            self.force_refresh_pending = True
+        self.refresh_event.set()
+
+    def consume_force_flag(self) -> bool:
+        force = self.force_refresh_pending
+        self.force_refresh_pending = False
+        return force
+
+
 async def run_daemon(connection: Any) -> None:
     """Start the local WebView server, register the Toolbelt panel, and sync state."""
     if iterm2 is None:
@@ -122,7 +150,7 @@ async def run_daemon(connection: Any) -> None:
 
     bridge = TmuxTreeBridge(connection, iterm2_module=iterm2)
     nav = TreeNavController(prefix_enabled=True)
-    refresh_event = asyncio.Event()
+    coordinator = _RefreshCoordinator()
     refresh_lock = asyncio.Lock()
     last_fingerprint: Optional[str] = None
     last_snapshot: Optional[TreeSnapshot] = None
@@ -183,45 +211,51 @@ async def run_daemon(connection: Any) -> None:
         logger.info("Action received: %s", payload)
         try:
             if action == "activate":
-                nav.close_nav()
-                await keyboard.sync_filter_state()
-                result = await bridge.activate_target(
-                    connection_id=payload.get("connection_id"),
-                    session_id=payload.get("session_id"),
-                    window_id=payload.get("window_id"),
-                    pane_id=payload.get("pane_id"),
-                )
-            elif action == "toggle_visibility":
-                result = await bridge.toggle_window_visibility(
-                    connection_id=payload.get("connection_id"),
-                    window_id=str(payload.get("window_id", "")),
-                    visible=bool(payload.get("visible", True)),
-                )
-            elif action == "new_window":
-                raw_sess = str(payload.get("session_id") or "").strip()
-                if raw_sess:
-                    result = await bridge.create_window(
+                with coordinator.action_scope():
+                    nav.close_nav()
+                    await keyboard.sync_filter_state()
+                    result = await bridge.activate_target(
                         connection_id=payload.get("connection_id"),
-                        session_id=raw_sess,
-                        name=payload.get("name"),
+                        session_id=payload.get("session_id"),
+                        window_id=payload.get("window_id"),
+                        pane_id=payload.get("pane_id"),
                     )
-                else:
-                    result = await bridge.create_window_in_current_session(
-                        name=payload.get("name"),
+            elif action == "toggle_visibility":
+                with coordinator.action_scope():
+                    result = await bridge.toggle_window_visibility(
+                        connection_id=payload.get("connection_id"),
+                        window_id=str(payload.get("window_id", "")),
+                        visible=bool(payload.get("visible", True)),
                     )
+            elif action == "new_window":
+                with coordinator.action_scope():
+                    raw_sess = str(payload.get("session_id") or "").strip()
+                    if raw_sess:
+                        result = await bridge.create_window(
+                            connection_id=payload.get("connection_id"),
+                            session_id=raw_sess,
+                            name=payload.get("name"),
+                        )
+                    else:
+                        result = await bridge.create_window_in_current_session(
+                            name=payload.get("name"),
+                        )
             elif action == "rename":
-                result = await bridge.rename_target(
-                    connection_id=payload.get("connection_id"),
-                    target_type=str(payload.get("target_type", "")),
-                    target_id=str(payload.get("target_id", "")),
-                    new_name=str(payload.get("new_name", "")),
-                )
+                with coordinator.action_scope():
+                    result = await bridge.rename_target(
+                        connection_id=payload.get("connection_id"),
+                        target_type=str(payload.get("target_type", "")),
+                        target_id=str(payload.get("target_id", "")),
+                        new_name=str(payload.get("new_name", "")),
+                    )
             elif action == "reorder_sessions":
-                result = await bridge.reorder_sessions(payload.get("sessions"))
+                with coordinator.action_scope():
+                    result = await bridge.reorder_sessions(payload.get("sessions"))
             elif action == "next_attention":
-                nav.close_nav()
-                await keyboard.sync_filter_state()
-                result = await bridge.jump_next_attention()
+                with coordinator.action_scope():
+                    nav.close_nav()
+                    await keyboard.sync_filter_state()
+                    result = await bridge.jump_next_attention()
             elif action == "set_prefix_enabled":
                 nav.prefix_enabled = bool(payload.get("enabled", True))
                 if not nav.prefix_enabled:
@@ -249,12 +283,9 @@ async def run_daemon(connection: Any) -> None:
             logger.exception("Action %s failed", action)
             return {"ok": False, "error": str(exc)}
 
-        # Immediately push updated state after every mutating/navigation action.
+        # Push updated state asynchronously over SSE so HTTP responses return immediately.
         logger.info("Action %s result: %s", action, result)
-        try:
-            await sync_now(force_broadcast=True)
-        except Exception:
-            refresh_event.set()
+        coordinator.schedule_refresh(force_broadcast=True)
         return result
 
     await _ensure_iterm2_tmux_preferences(connection)
@@ -264,20 +295,18 @@ async def run_daemon(connection: Any) -> None:
             nav.close_nav()
             await keyboard.sync_filter_state()
         try:
-            result = await bridge.activate_notification(
-                server_id=payload.get("server_id"),
-                window_id=payload.get("window_id"),
-                pane_id=payload.get("pane_id"),
-                before_activate=before_activate,
-            )
+            with coordinator.action_scope():
+                result = await bridge.activate_notification(
+                    server_id=payload.get("server_id"),
+                    window_id=payload.get("window_id"),
+                    pane_id=payload.get("pane_id"),
+                    before_activate=before_activate,
+                )
         except Exception as exc:
             logger.exception("Notification activation failed")
             result = {"handled": True, "ok": False, "error": str(exc)}
         if result.get("handled"):
-            try:
-                await sync_now(force_broadcast=True)
-            except Exception:
-                refresh_event.set()
+            coordinator.schedule_refresh(force_broadcast=True)
         return result
 
     html_path = Path(__file__).resolve().parent / "web" / "index.html"
@@ -307,12 +336,19 @@ async def run_daemon(connection: Any) -> None:
         async def poll_loop() -> None:
             while True:
                 try:
-                    await asyncio.wait_for(refresh_event.wait(), timeout=POLL_INTERVAL_SECONDS)
-                    refresh_event.clear()
+                    await asyncio.wait_for(
+                        coordinator.refresh_event.wait(), timeout=POLL_INTERVAL_SECONDS
+                    )
+                    coordinator.refresh_event.clear()
                 except asyncio.TimeoutError:
                     pass
+                # Yield the tmux -CC channel while an interactive action is running.
+                if coordinator.actions_in_flight > 0:
+                    await asyncio.sleep(0.05)
+                    continue
+                force = coordinator.consume_force_flag()
                 try:
-                    await sync_now()
+                    await sync_now(force_broadcast=force)
                 except Exception as exc:
                     logger.debug("Poll refresh error: %s", exc)
 
@@ -322,7 +358,7 @@ async def run_daemon(connection: Any) -> None:
                     async with iterm2.FocusMonitor(connection) as monitor:
                         while True:
                             await monitor.async_get_next_update()
-                            refresh_event.set()
+                            coordinator.schedule_refresh(force_broadcast=False)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

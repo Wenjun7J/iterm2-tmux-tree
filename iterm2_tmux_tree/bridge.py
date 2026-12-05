@@ -31,6 +31,8 @@ except ImportError:  # Allows running unit tests outside iTerm2's bundled runtim
 
 logger = logging.getLogger("iterm2_tmux_tree.bridge")
 AUTO_ACK_COOLDOWN_SECONDS = 2.0
+TMUX_QUERY_TIMEOUT_SECONDS = 3.5
+TMUX_ACTION_CMD_TIMEOUT_SECONDS = 5.0
 
 
 def quote_tmux_arg(value: str) -> str:
@@ -100,6 +102,17 @@ class TmuxTreeBridge:
         self._conn_meta_cache: Dict[str, Tuple[str, str, str]] = {}
         self._last_snapshot: Optional[TreeSnapshot] = None
         self._activate_lock = asyncio.Lock()
+        self._activate_seq: int = 0
+
+    async def _send_conn_cmd(
+        self,
+        tmux_conn: Any,
+        command: str,
+        *,
+        timeout: float = TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+    ) -> str:
+        """Send a command over `tmux -CC` with a bounded timeout."""
+        return await asyncio.wait_for(tmux_conn.async_send_command(command), timeout=timeout)
 
     @property
     def last_snapshot(self) -> Optional[TreeSnapshot]:
@@ -243,8 +256,16 @@ class TmuxTreeBridge:
         conn_id = getattr(tmux_conn, "connection_id", "") or ""
         fmt = SEP.join(("#{pid}", "#{socket_path}", "#{session_id}", "#{client_name}", "#{" + SERVER_ID_OPTION + "}"))
         try:
-            raw = await tmux_conn.async_send_command(f"display-message -p '{fmt}'")
+            raw = await self._send_conn_cmd(
+                tmux_conn,
+                f"display-message -p '{fmt}'",
+                timeout=TMUX_QUERY_TIMEOUT_SECONDS,
+            )
         except Exception:
+            cached = self._conn_meta_cache.get(conn_id)
+            if cached is not None:
+                cached_srv, cached_sess, cached_client = cached
+                return (cached_srv, cached_sess or None, cached_client)
             return (f"conn:{conn_id}", None, "")
 
         line = (raw or "").strip().splitlines()[0] if raw and raw.strip() else ""
@@ -284,13 +305,21 @@ class TmuxTreeBridge:
         )
         try:
             if clear_bell:
-                await tmux_conn.async_send_command(f"select-window -t {norm_win}")
+                await self._send_conn_cmd(
+                    tmux_conn,
+                    f"select-window -t {norm_win}",
+                    timeout=TMUX_QUERY_TIMEOUT_SECONDS,
+                )
             if clear_groups:
                 command = (
                     'python3 "$HOME/.config/tmux/agent-notify.py" '
                     f'--socket #{{q:socket_path}} seen {norm_win}'
                 )
-                await tmux_conn.async_send_command("run-shell " + quote_tmux_arg(command))
+                await self._send_conn_cmd(
+                    tmux_conn,
+                    "run-shell " + quote_tmux_arg(command),
+                    timeout=TMUX_QUERY_TIMEOUT_SECONDS,
+                )
         except Exception as exc:
             logger.debug("Auto-ack failed for focused window %s: %s", norm_win, exc)
 
@@ -360,8 +389,10 @@ class TmuxTreeBridge:
             attached_map: Dict[str, str] = entry["attached_sessions"]
 
             try:
-                raw_panes = await conn.async_send_command(
-                    f"list-panes -a -F '{LIST_PANES_FORMAT}'"
+                raw_panes = await self._send_conn_cmd(
+                    conn,
+                    f"list-panes -a -F '{LIST_PANES_FORMAT}'",
+                    timeout=TMUX_QUERY_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
                 errors.append(f"{primary_conn_id or 'tmux'}: {exc}")
@@ -405,6 +436,18 @@ class TmuxTreeBridge:
 
         combined_sessions.sort(key=session_sort_key)
 
+        if (
+            not combined_sessions
+            and errors
+            and self._last_snapshot is not None
+            and self._last_snapshot.source == "tmux-cc"
+        ):
+            logger.warning(
+                "Preserving previous tmux-cc snapshot after transient query failure: %s",
+                "; ".join(errors),
+            )
+            return self._last_snapshot
+
         msg = "; ".join(errors) if errors and not combined_sessions else ""
         return TreeSnapshot(
             source="tmux-cc",
@@ -438,7 +481,10 @@ class TmuxTreeBridge:
         last_err: Optional[Exception] = None
         for candidate in candidates:
             try:
-                await tmux_conn.async_set_tmux_window_visible(candidate, visible)
+                await asyncio.wait_for(
+                    tmux_conn.async_set_tmux_window_visible(candidate, visible),
+                    timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+                )
                 return
             except Exception as exc:
                 last_err = exc
@@ -530,7 +576,9 @@ class TmuxTreeBridge:
                     formatted.append(arg)
             cmd = " ".join(formatted)
             try:
-                return await tmux_conn.async_send_command(cmd)
+                return await self._send_conn_cmd(
+                    tmux_conn, cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+                )
             except Exception as exc:
                 logger.debug("tmux -CC command failed (%s): %s", cmd, exc)
                 return None
@@ -739,7 +787,13 @@ class TmuxTreeBridge:
             matches = []
             for conn in await self._get_tmux_connections():
                 try:
-                    identity = (await conn.async_send_command(" ".join(server_id_args()))).strip()
+                    identity = (
+                        await self._send_conn_cmd(
+                            conn,
+                            " ".join(server_id_args()),
+                            timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+                        )
+                    ).strip()
                 except Exception:
                     continue
                 if identity == server_id:
@@ -747,7 +801,11 @@ class TmuxTreeBridge:
             if not matches:
                 return {"handled": False, "ok": False}
 
-            raw = await matches[0].async_send_command(f"list-panes -a -F '{LIST_PANES_FORMAT}'")
+            raw = await self._send_conn_cmd(
+                matches[0],
+                f"list-panes -a -F '{LIST_PANES_FORMAT}'",
+                timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+            )
             snapshot = build_tree_snapshot((raw or "").splitlines(), source="tmux-cc")
             targets = [(sess, win) for sess in snapshot.sessions for win in sess.windows
                        if win.window_id == norm_win]
@@ -778,8 +836,18 @@ class TmuxTreeBridge:
         window_id: Optional[str] = None,
         pane_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Serialize activations so rapid double-clicks cannot race `switch-client`."""
+        """Serialize activations and skip stale clicks superseded while waiting."""
+        self._activate_seq += 1
+        req_seq = self._activate_seq
         async with self._activate_lock:
+            if req_seq != self._activate_seq:
+                logger.info(
+                    "Skipping superseded activate_target(session=%s, window=%s, pane=%s)",
+                    session_id,
+                    window_id,
+                    pane_id,
+                )
+                return {"ok": True, "mode": "superseded"}
             return await self._activate_target_unlocked(
                 connection_id=connection_id,
                 session_id=session_id,
@@ -853,7 +921,13 @@ class TmuxTreeBridge:
             return {"ok": False, "error": "No active tmux -CC connection available."}
 
         if expected_server_id is not None:
-            current = (await target_conn.async_send_command(" ".join(server_id_args()))).strip()
+            current = (
+                await self._send_conn_cmd(
+                    target_conn,
+                    " ".join(server_id_args()),
+                    timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+                )
+            ).strip()
             if current != expected_server_id:
                 return {"ok": False, "error": "Tmux server changed before activation."}
 
@@ -875,17 +949,25 @@ class TmuxTreeBridge:
                 else f"switch-client -t {norm_sess}"
             )
             logger.info("Sending %s on conn=%s", switch_cmd, conn_id)
-            await target_conn.async_send_command(switch_cmd)
+            await self._send_conn_cmd(
+                target_conn, switch_cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+            )
             if norm_win:
                 try:
-                    await target_conn.async_send_command(
-                        f"select-window -t {norm_sess}:{norm_win}"
+                    await self._send_conn_cmd(
+                        target_conn,
+                        f"select-window -t {norm_sess}:{norm_win}",
+                        timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
                     )
                 except Exception:
                     pass
             if norm_pane:
                 try:
-                    await target_conn.async_send_command(f"select-pane -t {norm_pane}")
+                    await self._send_conn_cmd(
+                        target_conn,
+                        f"select-pane -t {norm_pane}",
+                        timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+                    )
                 except Exception:
                     pass
 
@@ -992,18 +1074,30 @@ class TmuxTreeBridge:
 
         # Sync tmux active window/pane so `window_bell_flag` and hooks acknowledge cleanly.
         if norm_win:
-            await tmux_conn.async_send_command(f"select-window -t {norm_win}")
+            await self._send_conn_cmd(
+                tmux_conn, f"select-window -t {norm_win}", timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+            )
         if norm_pane:
-            await tmux_conn.async_send_command(f"select-pane -t {norm_pane}")
+            await self._send_conn_cmd(
+                tmux_conn, f"select-pane -t {norm_pane}", timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+            )
 
         # Selecting an already-current window need not emit a change hook. Use the
         # same idempotent acknowledgement handler explicitly, on the target server.
         if norm_win:
-            groups = await tmux_conn.async_send_command(f"show-options -wqv -t {norm_win} @agent_notify_groups")
+            groups = await self._send_conn_cmd(
+                tmux_conn,
+                f"show-options -wqv -t {norm_win} @agent_notify_groups",
+                timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+            )
             if groups and groups.strip() not in ("", "[]"):
                 command = ('python3 "$HOME/.config/tmux/agent-notify.py" '
                            f'--socket #{{q:socket_path}} seen {norm_win}')
-                await tmux_conn.async_send_command("run-shell " + quote_tmux_arg(command))
+                await self._send_conn_cmd(
+                    tmux_conn,
+                    "run-shell " + quote_tmux_arg(command),
+                    timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
+                )
 
         if norm_pane is None and session is not None:
             try:
@@ -1163,7 +1257,9 @@ class TmuxTreeBridge:
                 host_window_id,
                 is_attached_session,
             )
-            raw_out = await conn.async_send_command(cmd)
+            raw_out = await self._send_conn_cmd(
+                conn, cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+            )
             new_win_id = (
                 normalize_window_id(raw_out.strip().splitlines()[0])
                 if raw_out and raw_out.strip()
@@ -1299,8 +1395,10 @@ class TmuxTreeBridge:
 
         conn = await self._find_connection(connection_id)
         if conn is not None:
-            await conn.async_send_command(
-                f"{subcmd} -t {norm_target} {quote_tmux_arg(clean_name)}"
+            await self._send_conn_cmd(
+                conn,
+                f"{subcmd} -t {norm_target} {quote_tmux_arg(clean_name)}",
+                timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
             )
             return {"ok": True}
 
@@ -1309,6 +1407,51 @@ class TmuxTreeBridge:
             return {"ok": False, "error": f"Failed to run {subcmd}."}
         return {"ok": True}
 
+    async def _list_live_sessions(self, tmux_conn: Optional[Any]) -> Optional[Set[str]]:
+        """Return live normalized session IDs on `tmux_conn` (or local CLI), or None on error."""
+        raw = await self._run_tmux_cmd(
+            ["list-sessions", "-F", "#{session_id}"], tmux_conn=tmux_conn
+        )
+        if raw is None:
+            return None
+        live: Set[str] = set()
+        for line in raw.splitlines():
+            session_id = normalize_session_id(line)
+            if session_id is not None:
+                live.add(session_id)
+        return live
+
+    async def _write_server_session_orders(
+        self,
+        tmux_conn: Optional[Any],
+        updates: List[Tuple[str, int]],
+    ) -> bool:
+        """Write `@tmux_tree_order` for a server's sessions in one chained tmux command."""
+        if not updates:
+            return True
+        if tmux_conn is not None:
+            cmd = " ; ".join(
+                f"set-option -t {session_id} {SESSION_ORDER_OPTION} {index}"
+                for session_id, index in updates
+            )
+            try:
+                await self._send_conn_cmd(
+                    tmux_conn, cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+                )
+                return True
+            except Exception as exc:
+                logger.debug("tmux -CC batch set-option failed (%s): %s", cmd, exc)
+                return False
+
+        cli_args: List[str] = []
+        for session_id, index in updates:
+            if cli_args:
+                cli_args.append(";")
+            cli_args.extend(
+                ["set-option", "-t", session_id, SESSION_ORDER_OPTION, str(index)]
+            )
+        return (await self._local_run_fn(cli_args)) is not None
+
     async def reorder_sessions(self, sessions: object) -> Dict[str, Any]:
         """Store a user-chosen session order as `@tmux_tree_order` options.
 
@@ -1316,13 +1459,18 @@ class TmuxTreeBridge:
             sessions: The full desired order, as a list of
                 `{"connection_id": ..., "session_id": ...}` dicts. Each
                 session's list index is written to its own tmux server, so
-                sessions from several servers can interleave.
+                sessions from several servers can interleave. Sessions that
+                no longer exist are skipped, and each server's updates are
+                sent in a single chained command.
         """
         if not isinstance(sessions, list) or not sessions:
             return {"ok": False, "error": "sessions must be a non-empty list."}
 
         # Resolve every target first so a bad entry changes nothing.
+        open_conns = await self._get_tmux_connections()
         targets: List[Tuple[Optional[Any], str]] = []
+        seen_targets: Set[Tuple[int, str]] = set()
+        servers_by_key: Dict[int, Optional[Any]] = {}
         for entry in sessions:
             if not isinstance(entry, dict):
                 return {"ok": False, "error": f"Invalid session entry: {entry}"}
@@ -1330,22 +1478,56 @@ class TmuxTreeBridge:
             if session_id is None:
                 return {"ok": False, "error": f"Invalid session entry: {entry}"}
             connection_id = entry.get("connection_id")
-            conn = await self._find_connection(connection_id)
+            if not open_conns:
+                conn = None
+            elif connection_id:
+                conn = next(
+                    (c for c in open_conns if getattr(c, "connection_id", None) == connection_id),
+                    None,
+                )
+            else:
+                conn = open_conns[0]
             if connection_id and conn is None:
                 return {
                     "ok": False,
                     "error": "Target tmux connection is no longer available.",
                 }
+            server_key = id(conn)
+            target_key = (server_key, session_id)
+            if target_key in seen_targets:
+                continue
+            seen_targets.add(target_key)
+            servers_by_key.setdefault(server_key, conn)
             targets.append((conn, session_id))
 
-        for index, (conn, session_id) in enumerate(targets):
-            args = ["set-option", "-t", session_id, SESSION_ORDER_OPTION,
-                    str(index)]
-            if await self._run_tmux_cmd(args, tmux_conn=conn) is None:
-                return {
-                    "ok": False,
-                    "error": f"Failed to store the order of {session_id}.",
-                }
+        live_by_server: Dict[int, Set[str]] = {}
+        for server_key, conn in servers_by_key.items():
+            live = await self._list_live_sessions(conn)
+            if live is None:
+                return {"ok": False, "error": "Failed to query active tmux sessions."}
+            live_by_server[server_key] = live
+
+        live_targets = [
+            (conn, session_id)
+            for conn, session_id in targets
+            if session_id in live_by_server[id(conn)]
+        ]
+        updates_by_server: Dict[int, List[Tuple[str, int]]] = {}
+        for index, (conn, session_id) in enumerate(live_targets):
+            updates_by_server.setdefault(id(conn), []).append((session_id, index))
+
+        for server_key, updates in updates_by_server.items():
+            conn = servers_by_key[server_key]
+            if await self._write_server_session_orders(conn, updates):
+                continue
+            refreshed = await self._list_live_sessions(conn)
+            if refreshed is None:
+                return {"ok": False, "error": "Failed to store session order."}
+            retry_updates = [(sid, idx) for sid, idx in updates if sid in refreshed]
+            if len(retry_updates) == len(updates) or not await self._write_server_session_orders(
+                conn, retry_updates
+            ):
+                return {"ok": False, "error": "Failed to store session order."}
         return {"ok": True}
 
     async def jump_next_attention(self) -> Dict[str, Any]:

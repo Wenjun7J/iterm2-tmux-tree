@@ -6,7 +6,7 @@ import enum
 import unittest
 from typing import Any, List, Tuple
 
-from iterm2_tmux_tree.daemon import _ensure_iterm2_tmux_preferences
+from iterm2_tmux_tree.daemon import _RefreshCoordinator, _ensure_iterm2_tmux_preferences
 
 
 class _LegacyPreferenceKey(enum.Enum):
@@ -43,6 +43,35 @@ class TestDaemonPreferences(unittest.IsolatedAsyncioTestCase):
                 ("OpenTmuxDashboardIfHiddenWindows", False),
             ],
         )
+
+    async def test_refresh_coordinator_defers_polling_while_action_is_in_flight(self) -> None:
+        coord = _RefreshCoordinator()
+        self.assertEqual(coord.actions_in_flight, 0)
+        self.assertFalse(coord.refresh_event.is_set())
+        self.assertFalse(coord.consume_force_flag())
+
+        with coord.action_scope():
+            self.assertEqual(coord.actions_in_flight, 1)
+            with coord.action_scope():
+                self.assertEqual(coord.actions_in_flight, 2)
+            self.assertEqual(coord.actions_in_flight, 1)
+        self.assertEqual(coord.actions_in_flight, 0)
+
+        with self.assertRaises(RuntimeError):
+            with coord.action_scope():
+                self.assertEqual(coord.actions_in_flight, 1)
+                raise RuntimeError("boom")
+        self.assertEqual(coord.actions_in_flight, 0)
+
+        coord.schedule_refresh(force_broadcast=False)
+        self.assertTrue(coord.refresh_event.is_set())
+        self.assertFalse(coord.consume_force_flag())
+
+        coord.refresh_event.clear()
+        coord.schedule_refresh(force_broadcast=True)
+        self.assertTrue(coord.refresh_event.is_set())
+        self.assertTrue(coord.consume_force_flag())
+        self.assertFalse(coord.consume_force_flag())
 
 
 if __name__ == "__main__":

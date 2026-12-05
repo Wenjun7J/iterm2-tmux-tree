@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import unittest
 from typing import Any, Dict, List, Optional
+from unittest.mock import patch
 
 from iterm2_tmux_tree.bridge import (
     TmuxTreeBridge,
@@ -91,6 +94,7 @@ class FakeTmuxConnection:
         *,
         attached_session: str,
         panes_output: str,
+        sessions_output: Optional[str] = None,
         server_pid: str = "999",
         socket_path: str = "/tmp/tmux-501/default",
         client_name: str = "/dev/ttys001",
@@ -98,6 +102,7 @@ class FakeTmuxConnection:
         self.connection_id = connection_id
         self.attached_session = attached_session
         self.panes_output = panes_output
+        self.sessions_output = sessions_output
         self.server_pid = server_pid
         self.socket_path = socket_path
         self.client_name = client_name
@@ -116,6 +121,18 @@ class FakeTmuxConnection:
             return SEP.join((self.server_pid, self.socket_path, self.attached_session, self.client_name))
         if command.startswith("list-panes -a"):
             return self.panes_output
+        if command.startswith("list-sessions"):
+            if self.sessions_output is not None:
+                return self.sessions_output
+            sids: List[str] = []
+            for line in self.panes_output.splitlines():
+                if line.strip():
+                    sid = line.split(SEP, 1)[0].strip()
+                    if sid and sid not in sids:
+                        sids.append(sid)
+            if not sids and self.attached_session:
+                sids.append(self.attached_session)
+            return "\n".join(sids)
         if command.startswith("list-windows -t $1"):
             return f"@3{SEP}1\n@4{SEP}0\n@5{SEP}0\n" if SEP in command else "@3\n@4\n@5\n"
         if command.startswith("list-windows -t $0"):
@@ -262,10 +279,16 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
 
     async def test_reorder_sessions_writes_index_on_each_server(self) -> None:
         local = FakeTmuxConnection(
-            "local", attached_session="$0", panes_output=""
+            "local",
+            attached_session="$0",
+            panes_output="",
+            sessions_output="$0\n$1",
         )
         ssh = FakeTmuxConnection(
-            "ssh-remote", attached_session="$0", panes_output=""
+            "ssh-remote",
+            attached_session="$0",
+            panes_output="",
+            sessions_output="$0",
         )
         bridge = TmuxTreeBridge(
             object(),
@@ -280,15 +303,88 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res, {"ok": True})
         self.assertEqual(
-            ssh.commands, ["set-option -t $0 @tmux_tree_order 0"]
+            ssh.commands,
+            [
+                "list-sessions -F '#{session_id}'",
+                "set-option -t $0 @tmux_tree_order 0",
+            ],
         )
         self.assertEqual(
             local.commands,
             [
-                "set-option -t $1 @tmux_tree_order 1",
-                "set-option -t $0 @tmux_tree_order 2",
+                "list-sessions -F '#{session_id}'",
+                "set-option -t $1 @tmux_tree_order 1 ; set-option -t $0 @tmux_tree_order 2",
             ],
         )
+
+    async def test_reorder_sessions_skips_killed_sessions_and_recovers_midflight_kill(
+        self,
+    ) -> None:
+        # 1. Moving A ($0) to the bottom of [A, B, C, D] when C ($2) is already dead:
+        #    C is skipped and [B, D, A] receive consistent positions [0, 1, 2] in one command.
+        conn = FakeTmuxConnection(
+            "local",
+            attached_session="$0",
+            panes_output="",
+            sessions_output="$0\n$1\n$3",
+        )
+        bridge = TmuxTreeBridge(
+            object(), iterm2_module=FakeIterm2Module(FakeApp([]), [conn])
+        )
+        order_req = [
+            {"connection_id": "local", "session_id": "$1"},
+            {"connection_id": "local", "session_id": "$2"},
+            {"connection_id": "local", "session_id": "$3"},
+            {"connection_id": "local", "session_id": "$0"},
+        ]
+
+        res = await bridge.reorder_sessions(order_req)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            conn.commands,
+            [
+                "list-sessions -F '#{session_id}'",
+                "set-option -t $1 @tmux_tree_order 0"
+                " ; set-option -t $3 @tmux_tree_order 1"
+                " ; set-option -t $0 @tmux_tree_order 2",
+            ],
+        )
+
+        # 2. Mid-flight race: $2 dies after list-sessions and before the batch set-option runs.
+        conn.commands.clear()
+        conn.sessions_output = "$0\n$1\n$2\n$3"
+
+        def fail_on_dead_session(cmd: str) -> Optional[str]:
+            if cmd.startswith("set-option") and "$2" in cmd:
+                conn.sessions_output = "$0\n$1\n$3"
+                raise RuntimeError("can't find session: $2")
+            return None
+
+        conn.on_command = fail_on_dead_session
+        res_race = await bridge.reorder_sessions(order_req)
+        self.assertEqual(res_race, {"ok": True})
+        self.assertEqual(
+            conn.commands[-1],
+            "set-option -t $1 @tmux_tree_order 0"
+            " ; set-option -t $3 @tmux_tree_order 2"
+            " ; set-option -t $0 @tmux_tree_order 3",
+        )
+
+        # 3. Real write error when no session disappeared still reports failure.
+        conn.commands.clear()
+        conn.sessions_output = "$0\n$1"
+
+        def always_fail_write(cmd: str) -> Optional[str]:
+            if cmd.startswith("set-option"):
+                raise RuntimeError("transport closed")
+            return None
+
+        conn.on_command = always_fail_write
+        res_fail = await bridge.reorder_sessions([
+            {"connection_id": "local", "session_id": "$1"},
+            {"connection_id": "local", "session_id": "$0"},
+        ])
+        self.assertFalse(res_fail["ok"])
 
     async def test_reorder_sessions_rejects_bad_input_without_writing(
         self,
@@ -320,6 +416,8 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
 
         async def local_run(args: List[str]) -> str:
             calls.append(args)
+            if args[:1] == ["list-sessions"]:
+                return "$3\n$1\n"
             return ""
 
         bridge = TmuxTreeBridge(
@@ -328,13 +426,22 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
             local_run_fn=local_run,
         )
 
-        res = await bridge.reorder_sessions(
-            [{"connection_id": None, "session_id": "$3"}]
-        )
+        res = await bridge.reorder_sessions([
+            {"connection_id": None, "session_id": "$3"},
+            {"connection_id": None, "session_id": "$1"},
+        ])
 
         self.assertEqual(res, {"ok": True})
         self.assertEqual(
-            calls, [["set-option", "-t", "$3", "@tmux_tree_order", "0"]]
+            calls,
+            [
+                ["list-sessions", "-F", "#{session_id}"],
+                [
+                    "set-option", "-t", "$3", "@tmux_tree_order", "0",
+                    ";",
+                    "set-option", "-t", "$1", "@tmux_tree_order", "1",
+                ],
+            ],
         )
 
     async def test_combined_snapshot_interleaves_servers_by_stored_order(
@@ -698,6 +805,93 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         await bridge.collect_snapshot()
         seen_cmds_after = [c for c in conn.commands if c.startswith("run-shell") and "seen @1" in c]
         self.assertEqual(len(seen_cmds_after), 1)
+
+    async def test_activate_target_supersedes_queued_intermediate_clicks(self) -> None:
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        s2 = FakeSession("iterm-2", {"tmuxWindowPane": 2, "bellCount": 0})
+        s3 = FakeSession("iterm-3", {"tmuxWindowPane": 3, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], s1)
+        t2 = FakeTab("tab-2", "local", "@2", [s2], s2)
+        t3 = FakeTab("tab-3", "local", "@3", [s3], s3)
+        win = FakeWindow([t1, t2, t3], current_tab=t1)
+        app = FakeApp([win])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        orig_send = conn.async_send_command
+
+        async def _gated_send(command: str) -> str:
+            if command == "select-window -t @1":
+                first_started.set()
+                await release_first.wait()
+            return await orig_send(command)
+
+        conn.async_send_command = _gated_send  # type: ignore[method-assign]
+
+        task1 = asyncio.create_task(
+            bridge.activate_target(
+                connection_id="local", session_id="$0", window_id="@1", pane_id="%1"
+            )
+        )
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+        task2 = asyncio.create_task(
+            bridge.activate_target(
+                connection_id="local", session_id="$0", window_id="@2", pane_id="%2"
+            )
+        )
+        await asyncio.sleep(0)
+        task3 = asyncio.create_task(
+            bridge.activate_target(
+                connection_id="local", session_id="$0", window_id="@3", pane_id="%3"
+            )
+        )
+        await asyncio.sleep(0)
+
+        release_first.set()
+        res1, res2, res3 = await asyncio.gather(task1, task2, task3)
+
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["mode"], "direct")
+        self.assertEqual(res2, {"ok": True, "mode": "superseded"})
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["mode"], "direct")
+        self.assertNotIn("select-window -t @2", conn.commands)
+        self.assertIn("select-window -t @3", conn.commands)
+        self.assertEqual(len(s2.activated_calls), 0)
+        self.assertEqual(len(s3.activated_calls), 1)
+
+    async def test_collect_snapshot_preserves_last_snapshot_on_tmux_timeout(self) -> None:
+        s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
+        t1 = FakeTab("tab-1", "local", "@1", [s1], s1)
+        app = FakeApp([FakeWindow([t1], current_tab=t1)])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        first = await bridge.collect_snapshot()
+        self.assertEqual(first.source, "tmux-cc")
+        self.assertEqual(first.total_sessions, 2)
+
+        orig_send = conn.async_send_command
+
+        async def _slow_list_panes(command: str) -> str:
+            if command.startswith("list-panes -a"):
+                await asyncio.sleep(0.5)
+            return await orig_send(command)
+
+        conn.async_send_command = _slow_list_panes  # type: ignore[method-assign]
+
+        with patch("iterm2_tmux_tree.bridge.TMUX_QUERY_TIMEOUT_SECONDS", 0.05):
+            started = time.monotonic()
+            second = await bridge.collect_snapshot()
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.4)
+        self.assertIs(second, first)
+        self.assertEqual(second.source, "tmux-cc")
+        self.assertEqual(second.total_sessions, 2)
 
 
 if __name__ == "__main__":
