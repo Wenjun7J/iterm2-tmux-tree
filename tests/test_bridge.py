@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
 from iterm2_tmux_tree.bridge import (
+    TMUX_STALE_SNAPSHOT_GRACE_SECONDS,
     TmuxTreeBridge,
     encode_iterm_affinities,
     encode_iterm_hidden,
@@ -313,7 +314,8 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
             local.commands,
             [
                 "list-sessions -F '#{session_id}'",
-                "set-option -t $1 @tmux_tree_order 1 ; set-option -t $0 @tmux_tree_order 2",
+                "set-option -t $1 @tmux_tree_order 1",
+                "set-option -t $0 @tmux_tree_order 2",
             ],
         )
 
@@ -321,7 +323,9 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         # 1. Moving A ($0) to the bottom of [A, B, C, D] when C ($2) is already dead:
-        #    C is skipped and [B, D, A] receive consistent positions [0, 1, 2] in one command.
+        #    C is skipped and [B, D, A] receive consistent positions [0, 1, 2].
+        #    Each set-option is its own -CC request: tmux answers a `;`-chained line with
+        #    one reply block per command, which iTerm2 would pair with later requests.
         conn = FakeTmuxConnection(
             "local",
             attached_session="$0",
@@ -344,13 +348,15 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
             conn.commands,
             [
                 "list-sessions -F '#{session_id}'",
-                "set-option -t $1 @tmux_tree_order 0"
-                " ; set-option -t $3 @tmux_tree_order 1"
-                " ; set-option -t $0 @tmux_tree_order 2",
+                "set-option -t $1 @tmux_tree_order 0",
+                "set-option -t $3 @tmux_tree_order 1",
+                "set-option -t $0 @tmux_tree_order 2",
             ],
         )
 
-        # 2. Mid-flight race: $2 dies after list-sessions and before the batch set-option runs.
+        # 2. Mid-flight race: $2 dies after list-sessions and before its set-option runs.
+        #    The remaining writes still go out; the failure is accepted once a re-list
+        #    confirms $2 is gone, without rewriting the sessions that already succeeded.
         conn.commands.clear()
         conn.sessions_output = "$0\n$1\n$2\n$3"
 
@@ -364,10 +370,15 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         res_race = await bridge.reorder_sessions(order_req)
         self.assertEqual(res_race, {"ok": True})
         self.assertEqual(
-            conn.commands[-1],
-            "set-option -t $1 @tmux_tree_order 0"
-            " ; set-option -t $3 @tmux_tree_order 2"
-            " ; set-option -t $0 @tmux_tree_order 3",
+            conn.commands,
+            [
+                "list-sessions -F '#{session_id}'",
+                "set-option -t $1 @tmux_tree_order 0",
+                "set-option -t $2 @tmux_tree_order 1",
+                "set-option -t $3 @tmux_tree_order 2",
+                "set-option -t $0 @tmux_tree_order 3",
+                "list-sessions -F '#{session_id}'",
+            ],
         )
 
         # 3. Real write error when no session disappeared still reports failure.
@@ -892,6 +903,22 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertIs(second, first)
         self.assertEqual(second.source, "tmux-cc")
         self.assertEqual(second.total_sessions, 2)
+
+        # A connection that stays hung past the grace window surfaces the error
+        # instead of freezing the sidebar on the old tree.
+        first.timestamp -= TMUX_STALE_SNAPSHOT_GRACE_SECONDS + 1
+        with patch("iterm2_tmux_tree.bridge.TMUX_QUERY_TIMEOUT_SECONDS", 0.05):
+            third = await bridge.collect_snapshot()
+
+        self.assertIsNot(third, first)
+        self.assertEqual(third.total_sessions, 0)
+        self.assertEqual(third.message, "local: TimeoutError")
+
+        # Recovery replaces the error snapshot with live data again.
+        conn.async_send_command = orig_send  # type: ignore[method-assign]
+        fourth = await bridge.collect_snapshot()
+        self.assertEqual(fourth.total_sessions, 2)
+        self.assertEqual(fourth.message, "")
 
 
 if __name__ == "__main__":

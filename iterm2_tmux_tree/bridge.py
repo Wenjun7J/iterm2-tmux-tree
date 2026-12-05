@@ -33,6 +33,8 @@ logger = logging.getLogger("iterm2_tmux_tree.bridge")
 AUTO_ACK_COOLDOWN_SECONDS = 2.0
 TMUX_QUERY_TIMEOUT_SECONDS = 3.5
 TMUX_ACTION_CMD_TIMEOUT_SECONDS = 5.0
+# How long a failed tmux -CC poll may keep showing the last good tree before reporting the error.
+TMUX_STALE_SNAPSHOT_GRACE_SECONDS = 10.0
 
 
 def quote_tmux_arg(value: str) -> str:
@@ -395,7 +397,8 @@ class TmuxTreeBridge:
                     timeout=TMUX_QUERY_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
-                errors.append(f"{primary_conn_id or 'tmux'}: {exc}")
+                # `TimeoutError` stringifies to "", which would leave the UI message blank.
+                errors.append(f"{primary_conn_id or 'tmux'}: {str(exc) or type(exc).__name__}")
                 continue
 
             lines = [ln for ln in (raw_panes or "").splitlines() if ln.strip()]
@@ -441,6 +444,7 @@ class TmuxTreeBridge:
             and errors
             and self._last_snapshot is not None
             and self._last_snapshot.source == "tmux-cc"
+            and time.time() - self._last_snapshot.timestamp <= TMUX_STALE_SNAPSHOT_GRACE_SECONDS
         ):
             logger.warning(
                 "Preserving previous tmux-cc snapshot after transient query failure: %s",
@@ -1425,23 +1429,33 @@ class TmuxTreeBridge:
         self,
         tmux_conn: Optional[Any],
         updates: List[Tuple[str, int]],
-    ) -> bool:
-        """Write `@tmux_tree_order` for a server's sessions in one chained tmux command."""
+    ) -> List[Tuple[str, int]]:
+        """Write `@tmux_tree_order` for one server's sessions.
+
+        Returns:
+            The updates that are not confirmed as written (empty on success).
+
+        Over `-CC` every `set-option` is a separate request: tmux answers a
+        `;`-chained line with one `%begin/%end` block per command, while iTerm2
+        pairs each `async_send_command` with a single block, so chaining would
+        shift every later reply on that connection. The local CLI chains them
+        in one process; tmux stops at the first failing command there, so a
+        failure leaves all updates unconfirmed.
+        """
         if not updates:
-            return True
+            return []
         if tmux_conn is not None:
-            cmd = " ; ".join(
-                f"set-option -t {session_id} {SESSION_ORDER_OPTION} {index}"
-                for session_id, index in updates
-            )
-            try:
-                await self._send_conn_cmd(
-                    tmux_conn, cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
-                )
-                return True
-            except Exception as exc:
-                logger.debug("tmux -CC batch set-option failed (%s): %s", cmd, exc)
-                return False
+            failed: List[Tuple[str, int]] = []
+            for session_id, index in updates:
+                cmd = f"set-option -t {session_id} {SESSION_ORDER_OPTION} {index}"
+                try:
+                    await self._send_conn_cmd(
+                        tmux_conn, cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+                    )
+                except Exception as exc:
+                    logger.debug("tmux -CC set-option failed (%s): %s", cmd, exc)
+                    failed.append((session_id, index))
+            return failed
 
         cli_args: List[str] = []
         for session_id, index in updates:
@@ -1450,7 +1464,9 @@ class TmuxTreeBridge:
             cli_args.extend(
                 ["set-option", "-t", session_id, SESSION_ORDER_OPTION, str(index)]
             )
-        return (await self._local_run_fn(cli_args)) is not None
+        if (await self._local_run_fn(cli_args)) is None:
+            return list(updates)
+        return []
 
     async def reorder_sessions(self, sessions: object) -> Dict[str, Any]:
         """Store a user-chosen session order as `@tmux_tree_order` options.
@@ -1460,8 +1476,8 @@ class TmuxTreeBridge:
                 `{"connection_id": ..., "session_id": ...}` dicts. Each
                 session's list index is written to its own tmux server, so
                 sessions from several servers can interleave. Sessions that
-                no longer exist are skipped, and each server's updates are
-                sent in a single chained command.
+                no longer exist (including ones killed while writing) are
+                skipped.
         """
         if not isinstance(sessions, list) or not sessions:
             return {"ok": False, "error": "sessions must be a non-empty list."}
@@ -1518,14 +1534,16 @@ class TmuxTreeBridge:
 
         for server_key, updates in updates_by_server.items():
             conn = servers_by_key[server_key]
-            if await self._write_server_session_orders(conn, updates):
+            failed = await self._write_server_session_orders(conn, updates)
+            if not failed:
                 continue
+            # A failed write is only acceptable for a session killed since list-sessions.
             refreshed = await self._list_live_sessions(conn)
             if refreshed is None:
                 return {"ok": False, "error": "Failed to store session order."}
-            retry_updates = [(sid, idx) for sid, idx in updates if sid in refreshed]
-            if len(retry_updates) == len(updates) or not await self._write_server_session_orders(
-                conn, retry_updates
+            still_live = [(sid, idx) for sid, idx in failed if sid in refreshed]
+            if len(still_live) == len(failed) or await self._write_server_session_orders(
+                conn, still_live
             ):
                 return {"ok": False, "error": "Failed to store session order."}
         return {"ok": True}
