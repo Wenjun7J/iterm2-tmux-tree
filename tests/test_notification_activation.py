@@ -16,14 +16,12 @@ def pane_output(window="@7", pane="%7"):
 
 class TestNotificationActivation(unittest.IsolatedAsyncioTestCase):
     def connection(self, name, identity, session):
-        conn = FakeTmuxConnection(name, attached_session="$0", panes_output=pane_output())
+        conn = FakeTmuxConnection(
+            name, attached_session="$0", panes_output=pane_output(), server_id=identity
+        )
         groups = ['["agent-notify-test"]']
 
         def on_command(command):
-            if command.startswith("set-option -gqo @iterm2_tmux_tree_server_id"):
-                return identity
-            if command.startswith("display-message -p ") and "@iterm2_tmux_tree_server_id" in command:
-                return SEP.join((conn.server_pid, conn.socket_path, conn.attached_session, conn.client_name, identity))
             if command.startswith("show-options -wqv"):
                 return groups[0]
             if command.startswith("run-shell"):
@@ -55,6 +53,10 @@ class TestNotificationActivation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(remote.activated_calls), 1)
         self.assertFalse(any(c.startswith(("select-", "run-shell", "switch-client")) for c in local_conn.commands))
         self.assertTrue(any(c.startswith("run-shell") and "seen @7" in c for c in remote_conn.commands))
+        # Verify server-ID probe used separate commands (never `;`-chained) with no reply shift.
+        self.assertFalse(any(" ; " in c for c in local_conn.commands + remote_conn.commands))
+        self.assertEqual(local_conn._queued_replies, [])
+        self.assertEqual(remote_conn._queued_replies, [])
         self.assertNotIn(("ssh", "%7"), bridge._unread_panes)
         snapshot = await bridge.collect_snapshot()
         self.assertEqual(snapshot.total_sessions, 2)
@@ -115,7 +117,7 @@ class TestNotificationActivation(unittest.IsolatedAsyncioTestCase):
 
         def on_command(command):
             nonlocal identity_reads
-            if command.startswith("set-option -gqo @iterm2_tmux_tree_server_id"):
+            if command == "show-options -gqv @iterm2_tmux_tree_server_id":
                 identity_reads += 1
                 return ("a" if identity_reads == 1 else "b") * 32
             return old_command(command)
@@ -137,3 +139,16 @@ class TestNotificationActivation(unittest.IsolatedAsyncioTestCase):
         await bridge._focus_and_ack(conn, "local", tab, None, "@7", "%7")
         self.assertEqual(len(pane.activated_calls), 1)
         self.assertTrue(any(c.startswith("run-shell") for c in conn.commands))
+
+    async def test_fake_connection_models_chained_command_reply_desync(self):
+        conn = FakeTmuxConnection(
+            "local", attached_session="$0", panes_output=pane_output(), server_id="a" * 32
+        )
+        first = await conn.async_send_command(
+            "set-option -gqo @iterm2_tmux_tree_server_id " + ("f" * 32)
+            + " ; show-options -gqv @iterm2_tmux_tree_server_id"
+        )
+        # First reply belongs to set-option (""), leaving the UUID reply queued for the next command.
+        self.assertEqual(first, "")
+        shifted = await conn.async_send_command("list-panes -a -F '#{pane_id}'")
+        self.assertEqual(shifted, "a" * 32)

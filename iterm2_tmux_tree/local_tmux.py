@@ -32,6 +32,7 @@ async def run_local_tmux(args: List[str], timeout: float = 3.0) -> Optional[str]
     tmux_bin = find_tmux_binary()
     if not tmux_bin:
         return None
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             tmux_bin,
@@ -42,6 +43,16 @@ async def run_local_tmux(args: List[str], timeout: float = 3.0) -> Optional[str]
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except (OSError, asyncio.TimeoutError):
         return None
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
     if proc.returncode != 0:
         return None
     return stdout.decode("utf-8", errors="replace")

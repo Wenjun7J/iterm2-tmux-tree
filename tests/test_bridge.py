@@ -13,7 +13,9 @@ from iterm2_tmux_tree.bridge import (
     TmuxTreeBridge,
     encode_iterm_affinities,
     encode_iterm_hidden,
+    quote_tmux_arg,
 )
+from iterm2_tmux_tree.local_tmux import run_local_tmux
 from iterm2_tmux_tree.models import NodeStatus
 from iterm2_tmux_tree.parser import SEP
 
@@ -88,6 +90,43 @@ class FakeApp:
         self.current_terminal_window = windows[0] if windows else None
 
 
+def _split_tmux_commands(command: str) -> List[str]:
+    """Split a tmux command line on top-level unquoted `;` separators."""
+    segments: List[str] = []
+    buf: List[str] = []
+    quote: Optional[str] = None
+    escaped = False
+    for ch in command:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            continue
+        if ch == ";":
+            part = "".join(buf).strip()
+            if part:
+                segments.append(part)
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments or [""]
+
+
 class FakeTmuxConnection:
     def __init__(
         self,
@@ -99,6 +138,7 @@ class FakeTmuxConnection:
         server_pid: str = "999",
         socket_path: str = "/tmp/tmux-501/default",
         client_name: str = "/dev/ttys001",
+        server_id: Optional[str] = None,
     ) -> None:
         self.connection_id = connection_id
         self.attached_session = attached_session
@@ -107,18 +147,35 @@ class FakeTmuxConnection:
         self.server_pid = server_pid
         self.socket_path = socket_path
         self.client_name = client_name
+        self.server_id = server_id
         self.commands: List[str] = []
         self.visibility_calls: List[tuple[str, bool]] = []
         self.on_command = None
         self.on_visibility = None
+        self._queued_replies: List[str] = []
 
-    async def async_send_command(self, command: str) -> str:
-        self.commands.append(command)
+    def _eval_single_command(self, command: str) -> str:
         if self.on_command is not None:
             ret = self.on_command(command)
             if isinstance(ret, str):
                 return ret
+        if command.startswith("set-option -gqo @iterm2_tmux_tree_server_id "):
+            if not self.server_id:
+                self.server_id = command.split()[-1]
+            return ""
+        if command == "show-options -gqv @iterm2_tmux_tree_server_id":
+            return self.server_id or ""
         if command.startswith("display-message -p "):
+            if "@iterm2_tmux_tree_server_id" in command and self.server_id:
+                return SEP.join(
+                    (
+                        self.server_pid,
+                        self.socket_path,
+                        self.attached_session,
+                        self.client_name,
+                        self.server_id,
+                    )
+                )
             return SEP.join((self.server_pid, self.socket_path, self.attached_session, self.client_name))
         if command.startswith("list-panes -a"):
             return self.panes_output
@@ -139,6 +196,13 @@ class FakeTmuxConnection:
         if command.startswith("list-windows -t $0"):
             return f"@1{SEP}1\n@2{SEP}0\n" if SEP in command else "@1\n@2\n"
         return ""
+
+    async def async_send_command(self, command: str) -> str:
+        """Model real tmux -CC reply framing: one reply block per `;`-separated command."""
+        self.commands.append(command)
+        for segment in _split_tmux_commands(command):
+            self._queued_replies.append(self._eval_single_command(segment))
+        return self._queued_replies.pop(0)
 
     async def async_set_tmux_window_visible(self, window_id: str, visible: bool) -> None:
         self.visibility_calls.append((window_id, visible))
@@ -919,6 +983,294 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         fourth = await bridge.collect_snapshot()
         self.assertEqual(fourth.total_sessions, 2)
         self.assertEqual(fourth.message, "")
+
+    async def test_rejects_command_injection_in_ids_and_names(self) -> None:
+        app = FakeApp([FakeWindow([])])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        with self.assertRaises(ValueError):
+            quote_tmux_arg("ok\nrun-shell 'pwn'")
+        with self.assertRaises(ValueError):
+            quote_tmux_arg("ok\rrun-shell 'pwn'")
+        with self.assertRaises(ValueError):
+            quote_tmux_arg("bad\x00null")
+
+        bad_calls = [
+            bridge.rename_target(
+                connection_id="local",
+                target_type="window",
+                target_id="@1 ; run-shell 'touch /tmp/pwn'",
+                new_name="safe",
+            ),
+            bridge.rename_target(
+                connection_id="local",
+                target_type="window",
+                target_id="@1",
+                new_name="x\nrun-shell 'touch /tmp/pwn' #",
+            ),
+            bridge.activate_target(
+                connection_id="local",
+                session_id="$0 ; run-shell 'touch /tmp/pwn'",
+                window_id="@1",
+            ),
+            bridge.activate_target(
+                connection_id="local",
+                session_id="$0",
+                window_id="@1 ; run-shell 'touch /tmp/pwn'",
+            ),
+            bridge.activate_target(
+                connection_id="local",
+                session_id="$0",
+                window_id="@1",
+                pane_id="%1 ; run-shell 'touch /tmp/pwn'",
+            ),
+            bridge.create_window(
+                connection_id="local",
+                session_id="$0 ; run-shell 'touch /tmp/pwn'",
+            ),
+            bridge.create_window(
+                connection_id="local",
+                session_id="$0",
+                name="bad\nrun-shell 'pwn'",
+            ),
+            bridge.toggle_window_visibility(
+                connection_id="local",
+                window_id="@1 ; run-shell 'pwn'",
+                visible=False,
+            ),
+        ]
+        for coro in bad_calls:
+            res = await coro
+            self.assertFalse(res["ok"])
+        self.assertEqual(conn.commands, [])
+        self.assertEqual(conn.visibility_calls, [])
+
+    async def test_escapes_hash_in_window_and_session_names(self) -> None:
+        app = FakeApp([FakeWindow([])])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
+
+        ren = await bridge.rename_target(
+            connection_id="local",
+            target_type="window",
+            target_id="@2",
+            new_name="build #S C##",
+        )
+        self.assertTrue(ren["ok"])
+        self.assertIn('rename-window -t @2 "build ##S C####"', conn.commands)
+
+        created = await bridge.create_window_in_current_session(name="fix #1")
+        self.assertTrue(created["ok"])
+        new_win_cmds = [c for c in conn.commands if c.startswith("new-window")]
+        self.assertEqual(len(new_win_cmds), 1)
+        self.assertIn('-n "fix ##1"', new_win_cmds[0])
+        self.assertNotIn("####", new_win_cmds[0])
+
+        # Verify local CLI path escapes `#` as well.
+        cli_calls: List[List[str]] = []
+
+        async def _fake_local_run(args: List[str]) -> str:
+            cli_calls.append(args)
+            return "@9\n"
+
+        local_bridge = TmuxTreeBridge(
+            object(),
+            iterm2_module=FakeIterm2Module(app, []),
+            local_run_fn=_fake_local_run,
+        )
+        ren_local = await local_bridge.rename_target(
+            connection_id=None,
+            target_type="session",
+            target_id="$0",
+            new_name="proj #1",
+        )
+        self.assertTrue(ren_local["ok"])
+        self.assertEqual(cli_calls[-1], ["rename-session", "-t", "$0", "proj ##1"])
+
+    async def test_rejects_null_connection_id_when_cc_connections_exist(self) -> None:
+        app = FakeApp([FakeWindow([])])
+        remote_conn = FakeTmuxConnection(
+            "ssh-remote", attached_session="$0", panes_output=_sample_panes_output()
+        )
+        cli_calls: List[List[str]] = []
+
+        async def _fake_local_run(args: List[str]) -> str:
+            cli_calls.append(args)
+            return ""
+
+        bridge = TmuxTreeBridge(
+            object(),
+            iterm2_module=FakeIterm2Module(app, [remote_conn]),
+            local_run_fn=_fake_local_run,
+        )
+
+        for res in (
+            await bridge.activate_target(connection_id=None, session_id="$0", window_id="@1"),
+            await bridge.toggle_window_visibility(connection_id=None, window_id="@1", visible=False),
+            await bridge.create_window(connection_id=None, session_id="$0", name="w"),
+            await bridge.rename_target(
+                connection_id=None, target_type="window", target_id="@1", new_name="x"
+            ),
+            await bridge.reorder_sessions([{"connection_id": None, "session_id": "$0"}]),
+        ):
+            self.assertFalse(res["ok"])
+        self.assertEqual(remote_conn.commands, [])
+        self.assertEqual(cli_calls, [])
+
+    async def test_create_window_local_fallback_ignores_stale_cc_snapshot(self) -> None:
+        app = FakeApp([FakeWindow([])])
+        remote_conn = FakeTmuxConnection(
+            "ssh-remote", attached_session="$9", panes_output=_sample_panes_output()
+        )
+        iterm = FakeIterm2Module(app, [remote_conn])
+        cli_calls: List[List[str]] = []
+
+        async def _fake_local_query() -> List[str]:
+            return []
+
+        async def _fake_local_run(args: List[str]) -> str:
+            cli_calls.append(args)
+            return "@1\n"
+
+        bridge = TmuxTreeBridge(
+            object(),
+            iterm2_module=iterm,
+            local_query_fn=_fake_local_query,
+            local_run_fn=_fake_local_run,
+        )
+        await bridge.collect_snapshot()
+        self.assertEqual(bridge.last_snapshot.source, "tmux-cc")
+
+        # Remote -CC drops, leaving no local tmux sessions. Must not reuse remote `$0` on local CLI.
+        iterm.conns = []
+        res = await bridge.create_window_in_current_session()
+        self.assertFalse(res["ok"])
+        self.assertEqual(cli_calls, [])
+
+    async def test_polls_multiple_servers_concurrently_and_reports_partial_failure(self) -> None:
+        app = FakeApp([FakeWindow([])])
+        local_line = SEP.join(
+            (
+                "$0", "local-sess", "1", "", "", "@1", "1", "zsh", "1", "0", "0", "", "",
+                "%1", "1", "1", "101", "zsh", "~", "zsh",
+            )
+        )
+        remote_line = SEP.join(
+            (
+                "$0", "remote-sess", "1", "", "", "@2", "1", "vim", "1", "0", "0", "", "",
+                "%2", "1", "1", "202", "vim", "~", "vim",
+            )
+        )
+        c_local = FakeTmuxConnection(
+            "local", attached_session="$0", panes_output=local_line, server_pid="101", socket_path="/tmp/local"
+        )
+        c_remote = FakeTmuxConnection(
+            "ssh", attached_session="$0", panes_output=remote_line, server_pid="202", socket_path="/tmp/ssh"
+        )
+
+        orig_local = c_local.async_send_command
+        orig_remote = c_remote.async_send_command
+
+        async def _delayed_local(cmd: str) -> str:
+            await asyncio.sleep(0.15)
+            return await orig_local(cmd)
+
+        async def _delayed_remote(cmd: str) -> str:
+            await asyncio.sleep(0.15)
+            return await orig_remote(cmd)
+
+        c_local.async_send_command = _delayed_local  # type: ignore[method-assign]
+        c_remote.async_send_command = _delayed_remote  # type: ignore[method-assign]
+
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [c_local, c_remote]))
+        started = time.monotonic()
+        snap1 = await bridge.collect_snapshot()
+        elapsed = time.monotonic() - started
+        # 2 concurrent steps (identity + list-panes) = ~0.30s; sequential would be >= 0.60s.
+        self.assertLess(elapsed, 0.50)
+        self.assertEqual({s.name for s in snap1.sessions}, {"local-sess", "remote-sess"})
+        self.assertEqual(snap1.message, "")
+
+        # Now ssh times out on list-panes while local stays healthy.
+        c_local.async_send_command = orig_local  # type: ignore[method-assign]
+
+        async def _timeout_remote(cmd: str) -> str:
+            if cmd.startswith("list-panes -a"):
+                await asyncio.sleep(0.5)
+            return await orig_remote(cmd)
+
+        c_remote.async_send_command = _timeout_remote  # type: ignore[method-assign]
+
+        with patch("iterm2_tmux_tree.bridge.TMUX_QUERY_TIMEOUT_SECONDS", 0.05):
+            snap2 = await bridge.collect_snapshot()
+        # During grace, remote-sess is kept AND the error is reported in message.
+        self.assertEqual({s.name for s in snap2.sessions}, {"local-sess", "remote-sess"})
+        self.assertIn("ssh: TimeoutError", snap2.message)
+
+        # Past the grace window, failed server's cached sessions are dropped while error remains.
+        for cached in bridge._server_snapshot_cache.values():
+            cached.timestamp -= TMUX_STALE_SNAPSHOT_GRACE_SECONDS + 1
+        snap2.timestamp -= TMUX_STALE_SNAPSHOT_GRACE_SECONDS + 1
+        with patch("iterm2_tmux_tree.bridge.TMUX_QUERY_TIMEOUT_SECONDS", 0.05):
+            snap3 = await bridge.collect_snapshot()
+        self.assertEqual({s.name for s in snap3.sessions}, {"local-sess"})
+        self.assertIn("ssh: TimeoutError", snap3.message)
+
+    async def test_scan_iterm_state_fetches_session_variables_concurrently(self) -> None:
+        class _SlowSession(FakeSession):
+            async def async_get_variable(self, name: str) -> Any:
+                await asyncio.sleep(0.08)
+                return await super().async_get_variable(name)
+
+        sessions = [
+            _SlowSession(f"iterm-{i}", {"tmuxWindowPane": i, "bellCount": 0})
+            for i in range(1, 7)
+        ]
+        tab = FakeTab("tab-1", "local", "@1", sessions, sessions[0])
+        app = FakeApp([FakeWindow([tab], current_tab=tab)])
+        bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, []))
+
+        started = time.monotonic()
+        state = await bridge._scan_iterm_state(app)
+        elapsed = time.monotonic() - started
+        # 6 sessions x 2 vars sequentially would take >= 0.96s; concurrently takes ~0.08s.
+        self.assertLess(elapsed, 0.35)
+        self.assertEqual(len(state.pane_sessions), 6)
+
+    async def test_run_local_tmux_kills_child_process_on_timeout(self) -> None:
+        class _HangingProc:
+            def __init__(self) -> None:
+                self.returncode: Optional[int] = None
+                self.killed = False
+                self.waited = False
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                await asyncio.sleep(10.0)
+                return (b"", b"")
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                self.waited = True
+                return -9
+
+        fake_proc = _HangingProc()
+
+        async def _fake_exec(*_args: Any, **_kwargs: Any) -> _HangingProc:
+            return fake_proc
+
+        with (
+            patch("iterm2_tmux_tree.local_tmux.find_tmux_binary", return_value="/usr/bin/tmux"),
+            patch("asyncio.create_subprocess_exec", side_effect=_fake_exec),
+        ):
+            res = await run_local_tmux(["list-panes"], timeout=0.05)
+
+        self.assertIsNone(res)
+        self.assertTrue(fake_proc.killed)
+        self.assertTrue(fake_proc.waited)
 
 
 if __name__ == "__main__":
