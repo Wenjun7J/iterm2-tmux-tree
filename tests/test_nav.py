@@ -289,6 +289,56 @@ class TestNavController(unittest.TestCase):
         self.assertEqual(nav.get_flash_message(), "No windows need attention")
         self.assertEqual(nav.to_dict(quiet_snap)["flash_message"], "No windows need attention")
 
+    def test_h_and_space_fold_in_attention_and_filter_views_without_polluting_windows_mode(
+        self,
+    ) -> None:
+        snap = _make_sample_snapshot()
+        nav = TreeNavController()
+
+        # 1. Attention mode starts expanded, but `h` reaches parent and collapses cleanly.
+        nav.open_nav(snap, "attention")
+        self.assertEqual(nav.cursor_key, "w:local:$1:@3")
+        # Single-pane window @3 is not expandable -> `h` jumps to parent session $1.
+        self.assertEqual(nav.handle_nav_key(snap, "h").kind, "render")
+        self.assertEqual(nav.cursor_key, "s:local:$1")
+        # Second `h` collapses session $1 visibly.
+        self.assertEqual(nav.handle_nav_key(snap, "h").kind, "render")
+        self.assertEqual([it.key for it in nav.build_visible_items(snap)], ["s:local:$1"])
+        self.assertEqual(nav.to_dict(snap)["collapsed_keys"], ["s:local:$1"])
+        # Space expands it back.
+        self.assertEqual(nav.handle_nav_key(snap, " ").kind, "render")
+        self.assertEqual(
+            [it.key for it in nav.build_visible_items(snap)], ["s:local:$1", "w:local:$1:@3"]
+        )
+        # Re-collapse with Space, then switch to `w` (windows mode): `collapsed_keys` is unpolluted!
+        self.assertEqual(nav.handle_nav_key(snap, " ").kind, "render")
+        self.assertEqual(nav.handle_nav_key(snap, "w").kind, "render")
+        self.assertEqual(nav.collapsed_keys, set())
+        self.assertIn("w:local:$1:@3", [it.key for it in nav.build_visible_items(snap)])
+
+        # 2. `/` filter view: lock filter with Enter, then fold with `h`/`Space` and reach parent.
+        nav.open_nav(snap, "windows")
+        nav.handle_nav_key(snap, "/")
+        for ch in "dev":
+            nav.handle_nav_key(snap, ch)
+        # Lock filter (more than 1 matching row: s:$0, w:@1, w:@2, p:%2, p:%3).
+        self.assertEqual(nav.handle_nav_key(snap, "Enter").kind, "render")
+        self.assertFalse(nav.filter_active)
+        nav.cursor_key = "w:local:$0:@2"
+        # First `h` collapses multi-pane window @2 visibly.
+        self.assertEqual(nav.handle_nav_key(snap, "h").kind, "render")
+        visible_keys = [it.key for it in nav.build_visible_items(snap)]
+        self.assertNotIn("p:local:$0:@2:%2", visible_keys)
+        self.assertIn("w:local:$0:@2", nav.to_dict(snap)["collapsed_keys"])
+        # Second `h` jumps from collapsed window @2 to parent session $0.
+        self.assertEqual(nav.handle_nav_key(snap, "h").kind, "render")
+        self.assertEqual(nav.cursor_key, "s:local:$0")
+        # Clearing filter via `/` + `Escape` leaves `windows` mode `collapsed_keys` clean.
+        nav.handle_nav_key(snap, "/")
+        nav.handle_nav_key(snap, "Escape")
+        self.assertEqual(nav.collapsed_keys, set())
+        self.assertIn("p:local:$0:@2:%2", [it.key for it in nav.build_visible_items(snap)])
+
 
 if __name__ == "__main__":
     unittest.main()

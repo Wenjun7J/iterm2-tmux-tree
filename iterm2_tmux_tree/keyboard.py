@@ -111,6 +111,7 @@ class ItermKeyboardController:
         self._broadcast_state = broadcast_state
         self._refresh_state = refresh_state or broadcast_state
         self._filter_lock = asyncio.Lock()
+        self._wake_event = asyncio.Event()
         self._active_filter: Optional[Any] = None
         self._active_filter_mode: str = "none"  # "none" | "prefix" | "modal"
         self._ctrl_b_pattern_cache: Optional[Any] = None
@@ -213,7 +214,29 @@ class ItermKeyboardController:
             await asyncio.sleep(delay)
         async with self._filter_lock:
             desired = self._desired_filter_mode()
-            return await self._set_filter_mode_unlocked(desired)
+            acquired = await self._set_filter_mode_unlocked(desired)
+        self._wake_event.set()
+        return acquired
+
+    def _flash_bridge_error(self, exc: BaseException, fallback: str) -> None:
+        logger.warning("%s: %s", fallback, exc)
+        if isinstance(exc, asyncio.TimeoutError):
+            msg = "Tmux command timed out"
+        else:
+            msg = str(exc).split(";", 1)[0].strip().rstrip(".") or fallback
+        self._nav.set_flash(msg)
+
+    async def _safe_refresh_state(self) -> None:
+        try:
+            await self._refresh_state()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Failed to refresh state after keyboard action: %s", exc)
+            try:
+                await self._broadcast_state()
+            except Exception:
+                pass
 
     async def _send_literal_ctrl_b(self) -> None:
         """Forward a single literal Ctrl+b (`\\x02`) only when the user presses Ctrl+b twice."""
@@ -362,17 +385,35 @@ class ItermKeyboardController:
             current_name,
             clean_name,
         )
-        await self._bridge.rename_target(
-            connection_id=connection_id,
-            target_type=target_type,
-            target_id=target_id,
-            new_name=clean_name,
-        )
-        await self._refresh_state()
+        try:
+            res = await self._bridge.rename_target(
+                connection_id=connection_id,
+                target_type=target_type,
+                target_id=target_id,
+                new_name=clean_name,
+            )
+            if isinstance(res, dict) and not res.get("ok", True):
+                err = str(res.get("error") or "").strip().rstrip(".")
+                self._nav.set_flash(err or f"Failed to rename {target_type}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._flash_bridge_error(exc, f"Failed to rename {target_type}")
+        finally:
+            await self._safe_refresh_state()
 
     async def prompt_rename_active(self, target_type: str) -> None:
         """Prompt to rename the active tmux window (`Ctrl+b ,`) or session (`Ctrl+b $`)."""
-        snap = await self._get_snapshot()
+        try:
+            snap = await self._get_snapshot()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._nav.close_nav()
+            self._flash_bridge_error(exc, "Failed to query tmux sessions")
+            await self.sync_filter_state()
+            await self._broadcast_state()
+            return
         if not snap.sessions:
             self._nav.close_nav()
             await self.sync_filter_state()
@@ -486,17 +527,26 @@ class ItermKeyboardController:
                     self._nav.set_flash("No windows need attention")
                 else:
                     self._nav.set_flash(error.rstrip("."))
-        except RuntimeError as exc:
-            logger.warning("Failed to jump to attention window: %s", exc)
-            message = str(exc).split(";", 1)[0].strip().rstrip(".")
-            self._nav.set_flash(message or "Failed to switch to attention window")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._flash_bridge_error(exc, "Failed to switch to attention window")
         finally:
             await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
-            await self._refresh_state()
+            await self._safe_refresh_state()
 
     async def open_choose_tree(self, mode: str) -> None:
         """Activate modal filter first, then broadcast `choose-tree` navigation."""
-        snap = await self._get_snapshot()
+        try:
+            snap = await self._get_snapshot()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._nav.close_nav()
+            self._flash_bridge_error(exc, "Failed to query tmux sessions")
+            await self.sync_filter_state()
+            await self._broadcast_state()
+            return
         if mode == "attention" and not any(s.attention_count > 0 for s in snap.sessions):
             logger.info("No attention windows available for choose-tree (mode=attention)")
             self._nav.close_nav()
@@ -542,8 +592,17 @@ class ItermKeyboardController:
             logger.info("RPC invoked: tmux_tree_new_window()")
             self._nav.close_nav()
             await self.sync_filter_state()
-            await self._bridge.create_window_in_current_session()
-            await self._refresh_state()
+            try:
+                res = await self._bridge.create_window_in_current_session()
+                if isinstance(res, dict) and not res.get("ok", True):
+                    err = str(res.get("error") or "").strip().rstrip(".")
+                    self._nav.set_flash(err or "Failed to create tmux window")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._flash_bridge_error(exc, "Failed to create tmux window")
+            finally:
+                await self._safe_refresh_state()
 
         @it.RPC
         async def tmux_tree_rename_window() -> None:
@@ -575,34 +634,73 @@ class ItermKeyboardController:
         while True:
             try:
                 async with it.KeystrokeMonitor(self._connection) as monitor:
-                    while True:
-                        timeout: Optional[float] = None
-                        if self._nav.prefix_pending:
-                            timeout = PREFIX_TIMEOUT_SECONDS
-                        elif self._nav.active:
-                            timeout = NAV_IDLE_TIMEOUT_SECONDS
+                    await self.sync_filter_state()
+                    key_task: Optional[asyncio.Task[Any]] = None
+                    try:
+                        while True:
+                            self._wake_event.clear()
+                            remaining: Optional[float] = None
+                            if self._nav.prefix_pending:
+                                elapsed = (
+                                    max(0.0, time.monotonic() - self._nav.last_activity_at)
+                                    if self._nav.last_activity_at > 0
+                                    else 0.0
+                                )
+                                remaining = max(0.0, PREFIX_TIMEOUT_SECONDS - elapsed)
+                            elif self._nav.active:
+                                elapsed = (
+                                    max(0.0, time.monotonic() - self._nav.last_activity_at)
+                                    if self._nav.last_activity_at > 0
+                                    else 0.0
+                                )
+                                remaining = max(0.0, NAV_IDLE_TIMEOUT_SECONDS - elapsed)
 
-                        try:
-                            keystroke = (
-                                await asyncio.wait_for(monitor.async_get(), timeout=timeout)
-                                if timeout is not None
-                                else await monitor.async_get()
-                            )
-                        except asyncio.TimeoutError:
-                            if self._nav.prefix_pending or self._nav.active:
-                                logger.info("Keyboard navigation timed out; restoring resting filter")
+                            if key_task is None:
+                                key_task = asyncio.create_task(monitor.async_get())
+                            wake_task = asyncio.create_task(self._wake_event.wait())
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {key_task, wake_task},
+                                    timeout=remaining,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            finally:
+                                if not wake_task.done():
+                                    wake_task.cancel()
+                                    try:
+                                        await wake_task
+                                    except asyncio.CancelledError:
+                                        pass
+                                else:
+                                    wake_task.exception()
+
+                            if key_task in done:
+                                keystroke = key_task.result()
+                                key_task = None
+                                await self._handle_keystroke(keystroke)
+                                continue
+
+                            if not done and (self._nav.prefix_pending or self._nav.active):
+                                logger.info(
+                                    "Keyboard navigation timed out; restoring resting filter"
+                                )
                                 self._nav.close_nav()
                                 await self.sync_filter_state()
                                 await self._broadcast_state()
-                            continue
-
-                        await self._handle_keystroke(keystroke)
+                    finally:
+                        if key_task is not None:
+                            key_task.cancel()
+                            try:
+                                await key_task
+                            except BaseException:
+                                pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("KeystrokeMonitor unavailable (Toolbelt UI still active): %s", exc)
                 self._nav.close_nav()
-                await self.sync_filter_state()
+                async with self._filter_lock:
+                    await self._set_filter_mode_unlocked("none")
                 await asyncio.sleep(5.0)
 
     async def _handle_keystroke(self, keystroke: Any) -> None:
@@ -644,10 +742,17 @@ class ItermKeyboardController:
             if not ctrl and not shift and not alt and key == "c":
                 logger.info("Ctrl+b c: creating new window in current session")
                 try:
-                    await self._bridge.create_window_in_current_session()
+                    res = await self._bridge.create_window_in_current_session()
+                    if isinstance(res, dict) and not res.get("ok", True):
+                        err = str(res.get("error") or "").strip().rstrip(".")
+                        self._nav.set_flash(err or "Failed to create tmux window")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._flash_bridge_error(exc, "Failed to create tmux window")
                 finally:
                     await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
-                    await self._refresh_state()
+                    await self._safe_refresh_state()
                 return
 
             # `Ctrl+b ,` -> rename active tmux window (standard tmux `rename-window`).
@@ -688,15 +793,31 @@ class ItermKeyboardController:
 
         # State 3: Modal `choose-tree` keyboard navigation.
         if self._nav.active:
-            snap = await self._get_snapshot()
+            try:
+                snap = await self._get_snapshot()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._nav.close_nav()
+                self._flash_bridge_error(exc, "Failed to query tmux sessions")
+                await self.sync_filter_state()
+                await self._broadcast_state()
+                return
             outcome = self._nav.handle_nav_key(snap, key, ctrl=ctrl)
             if outcome.kind == "activate" and outcome.target:
                 logger.info("choose-tree activating target=%s via key=%r", outcome.target, key)
                 try:
-                    await self._bridge.activate_target(**outcome.target)
+                    res = await self._bridge.activate_target(**outcome.target)
+                    if isinstance(res, dict) and not res.get("ok", True):
+                        err = str(res.get("error") or "").strip().rstrip(".")
+                        self._nav.set_flash(err or "Failed to switch tmux target")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._flash_bridge_error(exc, "Failed to switch tmux target")
                 finally:
                     await self.sync_filter_state(delay=POST_ACTIVATE_RELEASE_DELAY_SECONDS)
-                    await self._refresh_state()
+                    await self._safe_refresh_state()
             elif outcome.kind == "rename" and outcome.target:
                 logger.info("choose-tree renaming target=%s via key=%r", outcome.target, key)
                 await self.prompt_rename_nav_target(snap, outcome.target)

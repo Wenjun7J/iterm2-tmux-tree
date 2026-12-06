@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import unittest
 from typing import Any, Dict, List
+from unittest.mock import patch
 
 from iterm2_tmux_tree.keyboard import ItermKeyboardController, decode_keystroke
 from iterm2_tmux_tree.models import PaneNode, SessionNode, TreeSnapshot, WindowNode
@@ -837,6 +839,242 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
             "Target native tab did not become visible",
         )
         self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+
+    async def test_bridge_errors_flash_without_tearing_down_keystroke_monitor(self) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        key_queue: asyncio.Queue[Any] = asyncio.Queue()
+        monitor_entries = 0
+
+        class _FakeMonitor:
+            async def __aenter__(self) -> "_FakeMonitor":
+                nonlocal monitor_entries
+                monitor_entries += 1
+                return self
+
+            async def __aexit__(self, _t: Any, _v: Any, _tb: Any) -> None:
+                pass
+
+            async def async_get(self) -> Any:
+                return await key_queue.get()
+
+        fake_it.KeystrokeMonitor = lambda _conn: _FakeMonitor()  # type: ignore[attr-defined]
+
+        bridge = _FakeBridge(events)
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _timeout_create() -> Dict[str, Any]:
+            raise asyncio.TimeoutError()
+
+        async def _timeout_activate(**_kwargs: Any) -> Dict[str, Any]:
+            raise asyncio.TimeoutError()
+
+        async def _error_rename(**_kwargs: Any) -> Dict[str, Any]:
+            raise RuntimeError("tmux connection lost")
+
+        bridge.create_window_in_current_session = _timeout_create  # type: ignore[method-assign]
+        bridge.activate_target = _timeout_activate  # type: ignore[method-assign]
+        bridge.rename_target = _error_rename  # type: ignore[method-assign]
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append("broadcast")
+
+        async def _refresh() -> None:
+            events.append("refresh")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_refresh,
+        )
+        with patch("iterm2_tmux_tree.keyboard.POST_ACTIVATE_RELEASE_DELAY_SECONDS", 0.0):
+            task = asyncio.create_task(ctrl._monitor_loop())
+            try:
+                ctrl_b = _FakeKeystroke(
+                    "\x02",
+                    keycode=_Keycode.ANSI_B,
+                    modifiers=[_Modifier.CONTROL],
+                    characters_ignoring_modifiers="b",
+                )
+                # 1. `Ctrl+b c` times out -> flashes notice, monitor stays up with prefix filter.
+                await key_queue.put(ctrl_b)
+                await key_queue.put(_FakeKeystroke("c", keycode=_Keycode.ANSI_C))
+                for _ in range(50):
+                    if nav.get_flash_message():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(nav.get_flash_message(), "Tmux command timed out")
+                self.assertEqual(monitor_entries, 1)
+                self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+
+                # 2. Immediate `Ctrl+b w` + `Enter` times out -> still same monitor, no 5s stall.
+                await key_queue.put(ctrl_b)
+                await key_queue.put(_FakeKeystroke("w"))
+                await key_queue.put(_FakeKeystroke("\r", keycode=_Keycode.RETURN))
+                for _ in range(50):
+                    if not nav.active and nav.get_flash_message() == "Tmux command timed out":
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertFalse(nav.active)
+                self.assertEqual(monitor_entries, 1)
+                self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+
+                # 3. `Ctrl+b ,` rename error -> flashes notice, monitor stays up.
+                fake_it.next_alert_result = "new-name"
+                await key_queue.put(ctrl_b)
+                await key_queue.put(_FakeKeystroke(","))
+                for _ in range(50):
+                    if nav.get_flash_message() == "tmux connection lost":
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(nav.get_flash_message(), "tmux connection lost")
+                self.assertEqual(monitor_entries, 1)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    async def test_monitor_failure_releases_filter_during_backoff_and_restores_on_recovery(
+        self,
+    ) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        attempts = 0
+        backoff_filter_count: List[int] = []
+        recovered = asyncio.Event()
+
+        real_sleep = asyncio.sleep
+
+        class _FlakyMonitor:
+            async def __aenter__(self) -> "_FlakyMonitor":
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("transient monitor failure")
+                return self
+
+            async def __aexit__(self, _t: Any, _v: Any, _tb: Any) -> None:
+                pass
+
+            async def async_get(self) -> Any:
+                recovered.set()
+                await real_sleep(10.0)
+                return _FakeKeystroke("x")
+
+        fake_it.KeystrokeMonitor = lambda _conn: _FlakyMonitor()  # type: ignore[attr-defined]
+        bridge = _FakeBridge(events)
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _noop() -> None:
+            pass
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_noop,
+            refresh_state=_noop,
+        )
+        await ctrl.sync_filter_state()
+        self.assertEqual(len(fake_it.active_filters), 1)
+
+        async def _inspecting_sleep(delay: float) -> None:
+            if delay >= 5.0:
+                backoff_filter_count.append(len(fake_it.active_filters))
+                await real_sleep(0.01)
+            else:
+                await real_sleep(delay)
+
+        with patch("iterm2_tmux_tree.keyboard.asyncio.sleep", side_effect=_inspecting_sleep):
+            task = asyncio.create_task(ctrl._monitor_loop())
+            try:
+                await asyncio.wait_for(recovered.wait(), timeout=2.0)
+                self.assertEqual(backoff_filter_count, [0])
+                self.assertEqual(len(fake_it.active_filters), 1)
+                self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    async def test_rpc_opened_choose_tree_respects_nav_idle_timeout(self) -> None:
+        events: List[str] = []
+        active_sess = _FakeSession()
+        fake_it = _FakeIterm2(events, active_sess)
+        monitor_waiting = asyncio.Event()
+
+        class _IdleMonitor:
+            async def __aenter__(self) -> "_IdleMonitor":
+                return self
+
+            async def __aexit__(self, _t: Any, _v: Any, _tb: Any) -> None:
+                pass
+
+            async def async_get(self) -> Any:
+                monitor_waiting.set()
+                await asyncio.sleep(10.0)
+                return _FakeKeystroke("x")
+
+        fake_it.KeystrokeMonitor = lambda _conn: _IdleMonitor()  # type: ignore[attr-defined]
+        bridge = _FakeBridge(events)
+        nav = TreeNavController(prefix_enabled=True)
+        snap = _make_snapshot()
+
+        async def _get_snap() -> TreeSnapshot:
+            return snap
+
+        async def _broadcast() -> None:
+            events.append(f"broadcast(active={nav.active})")
+
+        ctrl = ItermKeyboardController(
+            connection=object(),
+            iterm2_module=fake_it,
+            bridge=bridge,
+            nav=nav,
+            get_snapshot=_get_snap,
+            broadcast_state=_broadcast,
+            refresh_state=_broadcast,
+        )
+
+        with patch("iterm2_tmux_tree.keyboard.NAV_IDLE_TIMEOUT_SECONDS", 0.08):
+            task = asyncio.create_task(ctrl._monitor_loop())
+            try:
+                await asyncio.wait_for(monitor_waiting.wait(), timeout=1.0)
+                # Loop is now blocked waiting with nav inactive; open choose-tree via RPC.
+                await ctrl.open_choose_tree("windows")
+                self.assertTrue(nav.active)
+                for _ in range(50):
+                    if not nav.active:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertFalse(nav.active)
+                self.assertEqual(fake_it.effective_patterns[0].keycodes, [_Keycode.ANSI_B])
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 if __name__ == "__main__":

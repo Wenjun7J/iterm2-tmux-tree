@@ -74,10 +74,21 @@ class TreeNavController:
         self.mode: str = "windows"  # "windows" | "sessions" | "attention"
         self.cursor_key: Optional[str] = None
         self.collapsed_keys: Set[str] = set()
+        self._forced_collapsed_keys: Set[str] = set()
         self.filter_active: bool = False
         self.filter_query: str = ""
+        self.last_activity_at: float = 0.0
         self._flash_message: str = ""
         self._flash_until: float = 0.0
+
+    def _touch(self) -> None:
+        self.last_activity_at = time.monotonic()
+
+    def _is_force_expand(self) -> bool:
+        return bool(self.filter_query.strip()) or self.mode == "attention"
+
+    def _active_collapsed_set(self) -> Set[str]:
+        return self._forced_collapsed_keys if self._is_force_expand() else self.collapsed_keys
 
     def set_flash(self, message: str, duration: float = 2.5) -> None:
         self._flash_message = message
@@ -97,6 +108,7 @@ class TreeNavController:
     def enter_prefix(self) -> None:
         self.clear_flash()
         self.prefix_pending = True
+        self._touch()
 
     def cancel_prefix(self) -> None:
         self.prefix_pending = False
@@ -107,9 +119,12 @@ class TreeNavController:
         self.filter_active = False
         self.filter_query = ""
         self.cursor_key = None
+        self._forced_collapsed_keys.clear()
 
     def set_view_mode(self, snapshot: TreeSnapshot, mode: str) -> None:
         """Apply `sessions` (collapse all) or `windows` (expand all) collapse state."""
+        self._forced_collapsed_keys.clear()
+        self._touch()
         if mode == "sessions":
             self.mode = "sessions"
             self.collapsed_keys = {session_row_key(s) for s in snapshot.sessions}
@@ -131,6 +146,7 @@ class TreeNavController:
         self.active = True
         self.filter_active = False
         self.filter_query = ""
+        self._forced_collapsed_keys.clear()
         self.set_view_mode(snapshot, mode)
 
         items = self.build_visible_items(snapshot)
@@ -187,7 +203,7 @@ class TreeNavController:
     def build_visible_items(self, snapshot: TreeSnapshot) -> List[NavItem]:
         """Flatten the compact tree into the exact ordered list of visible rows."""
         query = self.filter_query.strip().lower()
-        force_expand = bool(query) or self.mode == "attention"
+        collapsed_set = self._active_collapsed_set()
         items: List[NavItem] = []
 
         for sess in snapshot.sessions:
@@ -219,7 +235,7 @@ class TreeNavController:
                 continue
 
             s_key = session_row_key(sess)
-            s_collapsed = (not force_expand) and (s_key in self.collapsed_keys)
+            s_collapsed = s_key in collapsed_set
             active_win = next((w for w in sess.windows if w.tmux_active), None) or (
                 sess.windows[0] if sess.windows else None
             )
@@ -243,7 +259,7 @@ class TreeNavController:
             for win in matching_windows:
                 w_key = window_row_key(sess, win)
                 multi_pane = len(win.panes) > 1
-                w_collapsed = (not force_expand) and (w_key in self.collapsed_keys)
+                w_collapsed = w_key in collapsed_set
                 sole_pane_id = win.panes[0].pane_id if len(win.panes) == 1 else None
                 items.append(
                     NavItem(
@@ -301,6 +317,7 @@ class TreeNavController:
         if not self.active:
             return NavOutcome("noop")
 
+        self._touch()
         items = self.build_visible_items(snapshot)
         cur_idx = self._ensure_cursor(items)
 
@@ -309,6 +326,7 @@ class TreeNavController:
             if key == "Escape":
                 self.filter_active = False
                 self.filter_query = ""
+                self._forced_collapsed_keys.clear()
                 new_items = self.build_visible_items(snapshot)
                 self._ensure_cursor(new_items)
                 return NavOutcome("render")
@@ -321,11 +339,13 @@ class TreeNavController:
                 return NavOutcome("render")
             if key == "Backspace":
                 self.filter_query = self.filter_query[:-1]
+                self._forced_collapsed_keys.clear()
                 new_items = self.build_visible_items(snapshot)
                 self._ensure_cursor(new_items)
                 return NavOutcome("render")
             if not ctrl and len(key) == 1 and key.isprintable():
                 self.filter_query += key
+                self._forced_collapsed_keys.clear()
                 new_items = self.build_visible_items(snapshot)
                 self._ensure_cursor(new_items)
                 return NavOutcome("render")
@@ -426,9 +446,10 @@ class TreeNavController:
             return NavOutcome("rename", target)
 
         # Expand / step into child
+        active_collapsed = self._active_collapsed_set()
         if key in {"l", "ArrowRight"}:
             if current.expandable and not current.expanded:
-                self.collapsed_keys.discard(current.key)
+                active_collapsed.discard(current.key)
                 return NavOutcome("render")
             if current.expandable and current.expanded and cur_idx + 1 < len(items):
                 if items[cur_idx + 1].parent_key == current.key:
@@ -439,7 +460,7 @@ class TreeNavController:
         # Collapse / jump to parent
         if key in {"h", "ArrowLeft"}:
             if current.expandable and current.expanded:
-                self.collapsed_keys.add(current.key)
+                active_collapsed.add(current.key)
                 return NavOutcome("render")
             if current.parent_key:
                 self.cursor_key = current.parent_key
@@ -450,9 +471,9 @@ class TreeNavController:
         if key in {" ", "Space", "Tab"}:
             if current.expandable:
                 if current.expanded:
-                    self.collapsed_keys.add(current.key)
+                    active_collapsed.add(current.key)
                 else:
-                    self.collapsed_keys.discard(current.key)
+                    active_collapsed.discard(current.key)
                 return NavOutcome("render")
             return NavOutcome("noop")
 
@@ -475,7 +496,7 @@ class TreeNavController:
             "active": self.active,
             "mode": self.mode,
             "cursor_key": self.cursor_key,
-            "collapsed_keys": sorted(self.collapsed_keys),
+            "collapsed_keys": sorted(self._active_collapsed_set()),
             "filter_active": self.filter_active,
             "filter_query": self.filter_query,
             "flash_message": self.get_flash_message(),
