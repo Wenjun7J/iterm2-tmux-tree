@@ -647,6 +647,7 @@
       let initialVersion = null;
       let statusFilter = "all"; // "all" | "working" | "attention"
       let searchQuery = "";
+      let wasNavActive = false;
       let editingTarget = null;
       let errorToast = "";
       let isPointerDown = false;
@@ -691,6 +692,14 @@
         render();
       }
 
+      function requestRender() {
+        if (shouldDeferRender()) {
+          pendingSnapshotRender = true;
+          return;
+        }
+        render();
+      }
+
       async function sendAction(payload) {
         errorToast = "";
         const controller = new AbortController();
@@ -709,7 +718,7 @@
           const data = await res.json();
           if (!data.ok && data.error) {
             errorToast = data.error;
-            render();
+            requestRender();
           }
           return data;
         } catch (err) {
@@ -718,7 +727,7 @@
               ? "Request timed out. Retrying on next click."
               : String(err);
           errorToast = msg;
-          render();
+          requestRender();
           return { ok: false, error: msg };
         } finally {
           clearTimeout(timer);
@@ -808,7 +817,9 @@
 
       function effectiveFilter() {
         const nav = getNav();
-        if (nav.active && nav.mode === "attention") return "attention";
+        if (nav.active) {
+          return nav.mode === "attention" ? "attention" : "all";
+        }
         return statusFilter;
       }
 
@@ -979,7 +990,7 @@
           if (save && nextVal && nextVal !== initialValue) {
             onCommit(nextVal);
           } else {
-            render();
+            requestRender();
           }
         };
 
@@ -1017,7 +1028,11 @@
         const showShortcuts = Boolean(nav.active);
 
         if (nav.active) {
+          wasNavActive = true;
           searchInput.value = nav.filter_query || "";
+        } else if (wasNavActive) {
+          wasNavActive = false;
+          searchInput.value = searchQuery || "";
         }
         searchInput.classList.toggle("nav-filter-active", Boolean(nav.active && nav.filter_active));
 
@@ -1077,10 +1092,13 @@
         container.innerHTML = "";
         lastVisibleItems = [];
 
-        if (errorToast) {
+        const bannerMessage =
+          errorToast ||
+          (snapshot && snapshot.source === "tmux-cc" && snapshot.message ? snapshot.message : "");
+        if (bannerMessage) {
           const errDiv = document.createElement("div");
           errDiv.className = "error-banner";
-          errDiv.textContent = errorToast;
+          errDiv.textContent = bannerMessage;
           container.appendChild(errDiv);
         }
 
@@ -1098,13 +1116,15 @@
           return;
         }
 
-        const forceExpand = Boolean(query.trim()) || filterMode !== "all";
+        const forceExpand = nav.active ? false : Boolean(query.trim()) || filterMode !== "all";
         const activeCursorKey = nav.active ? nav.cursor_key : null;
         let shortcutCounter = 0;
 
         function nextShortcutFor(rowKey) {
-          if (nav.active && nav.shortcuts && Object.prototype.hasOwnProperty.call(nav.shortcuts, rowKey)) {
-            return nav.shortcuts[rowKey];
+          if (nav.active) {
+            return nav.shortcuts && Object.prototype.hasOwnProperty.call(nav.shortcuts, rowKey)
+              ? nav.shortcuts[rowKey]
+              : null;
           }
           if (shortcutCounter < 10) {
             return String(shortcutCounter++);
@@ -1652,8 +1672,17 @@
         }
       });
 
+      function exitNavLocally() {
+        if (getNav().active) {
+          if (snapshot && snapshot.nav) snapshot.nav.active = false;
+          wasNavActive = false;
+          sendAction({ action: "nav_cancel" });
+        }
+      }
+
       document.getElementById("searchInput").addEventListener("input", (e) => {
         searchQuery = e.target.value || "";
+        exitNavLocally();
         render();
       });
 
@@ -1661,6 +1690,7 @@
         if (e.key === "Escape") {
           e.target.value = "";
           searchQuery = "";
+          exitNavLocally();
           blurActiveControl();
           render();
         } else if (e.key === "Enter" && lastVisibleItems.length > 0) {
@@ -1690,6 +1720,7 @@
       for (const id of ["filterAll", "filterWork", "filterAttn"]) {
         document.getElementById(id).addEventListener("click", (e) => {
           statusFilter = e.currentTarget.dataset.filter;
+          exitNavLocally();
           blurActiveControl();
           render();
         });
