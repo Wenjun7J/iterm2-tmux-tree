@@ -56,6 +56,7 @@ class NotificationSetup(unittest.TestCase):
         self.assertEqual((self.compat / "agent-notify.conf").resolve(), setup.ROOT / "tmux/agent-notify.conf")
         self.assertTrue((self.compat / "focus-iterm.applescript").exists())
         config = load_toml(self.codex.read_text())
+        self.assertEqual(config["notify"][0], "python3")
         self.assertEqual(config["notify"][1], str(self.compat / "agent-notify.py"))
         self.assertIn(str(self.codex.parent), config["notify"])
         self.assertEqual(config["approval_policy"], old_codex["approval_policy"])
@@ -188,6 +189,77 @@ class NotificationSetup(unittest.TestCase):
         self.assertIn(["tmux", "unbind-key", "a"], calls)
         self.assertIn(["tmux", "bind-key", "s", "choose-tree", "-Zs"], calls)
         self.assertFalse(any(c[1:3] == ["bind-key", "w"] for c in calls))
+
+    def test_callbacks_and_launchd_plist_do_not_bake_ephemeral_sys_executable(self):
+        ephemeral = "/tmp/ephemeral-conda/bin/python3"
+        with patch.object(setup.sys, "executable", ephemeral):
+            setup.configure(self.home)
+        config = load_toml(self.codex.read_text())
+        self.assertEqual(config["notify"][0], "python3")
+        self.assertNotEqual(config["notify"][0], ephemeral)
+        job = plistlib.loads(self.plist.read_bytes())
+        self.assertNotEqual(job["ProgramArguments"][0], ephemeral)
+        self.assertIn(job["ProgramArguments"][0], (*setup.LAUNCHD_PYTHONS, setup.CALLBACK_PYTHON))
+
+    def test_activate_retries_launchctl_bootstrap_after_async_bootout(self):
+        setup.configure(self.home)
+        bootstrap_attempts = 0
+
+        def run(command, **kwargs):
+            nonlocal bootstrap_attempts
+            if command[:2] == ["launchctl", "bootstrap"]:
+                bootstrap_attempts += 1
+                rc = 5 if bootstrap_attempts < 3 else 0
+                return subprocess.CompletedProcess(command, rc, stdout=b"", stderr=b"I/O error")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with patch.object(setup.sys, "platform", "darwin"), \
+                patch.object(setup.shutil, "which", return_value="tmux"), \
+                patch.object(setup.subprocess, "run", side_effect=run), \
+                patch.object(setup.time, "sleep") as sleep_mock:
+            setup.activate(self.home)
+        self.assertEqual(bootstrap_attempts, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_fresh_uninstall_skips_empty_status_right_length_and_restores_saved_length(self):
+        (self.compat / "agent-notify.conf").unlink()
+
+        for saved_length, expect_length_restore in (("", False), ("40", True)):
+            with self.subTest(saved_length=saved_length):
+                calls = []
+
+                def run(command, **kwargs):
+                    calls.append(command)
+                    output = ""
+                    if command[1:4] == ["show-options", "-gqv", "status-right"]:
+                        output = "#{@agent_notify_working_badge}#{@agent_notify_original_status_right}"
+                    elif command[1:4] == [
+                        "show-options",
+                        "-gqv",
+                        "@agent_notify_original_status_right_length",
+                    ]:
+                        output = saved_length + "\n" if saved_length else ""
+                    return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+                with patch.object(setup.sys, "platform", "linux"), \
+                        patch.object(setup.shutil, "which", return_value="tmux"), \
+                        patch.object(setup.subprocess, "run", side_effect=run):
+                    setup.activate(self.home)
+                self.assertIn(
+                    ["tmux", "set-option", "-gF", "status-right",
+                     "#{@agent_notify_original_status_right}"],
+                    calls,
+                )
+                length_calls = [
+                    c for c in calls if len(c) >= 4 and c[3] == "status-right-length"
+                ]
+                if expect_length_restore:
+                    self.assertEqual(
+                        length_calls,
+                        [["tmux", "set-option", "-g", "status-right-length", "40"]],
+                    )
+                else:
+                    self.assertEqual(length_calls, [])
 
 
 if __name__ == "__main__":

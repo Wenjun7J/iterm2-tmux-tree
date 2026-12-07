@@ -450,6 +450,59 @@ terminal_title = ["project"]
         )
         uninstall_activate.assert_not_called()
 
+    def test_uninstalled_profile_is_not_readopted_by_subsequent_default_install(self):
+        removed = self.home / ".codex-removed/config.toml"
+        removed.parent.mkdir()
+        removed.write_text('model = "keep-me"\n')
+        catalog = self.home / "default-profiles.json"
+        catalog.write_text(json.dumps({"codex": [".codex", ".codex-removed"], "agy": []}))
+
+        # 1. Install with both profiles, then remove `.codex-removed` from catalog and uninstall.
+        engine.apply(
+            manage.build_plan(
+                self.home,
+                state=self.state,
+                catalog=catalog,
+                components=("codex", "notifications"),
+            )
+        )
+        engine.apply(
+            manage.build_plan(
+                self.home,
+                state=self.state,
+                catalog=catalog,
+                components=("codex", "notifications"),
+                uninstall=True,
+            ),
+            operation="uninstall",
+        )
+        self.assertEqual(removed.read_text(), 'model = "keep-me"\n')
+
+        # 2. Simulate default `install` (no --profiles): `.codex-removed` must NOT be re-adopted
+        # even when installation.json exists or notifications-install.json recorded it earlier.
+        plan = manage.build_plan(
+            self.home,
+            state=self.state,
+            components=("codex", "notifications"),
+        )
+        self.assertFalse(any(change.path == removed.resolve() for change in plan.changes))
+        self.assertTrue(
+            any("Skipped uncataloged profile:" in note and ".codex-removed" in note
+                for note in plan.notes)
+        )
+
+        # Even if installation.json is removed, an uninstalled notifications-install.json must
+        # not count as legacy ownership.
+        (self.state / "installation.json").unlink()
+        plan_without_manifest = manage.build_plan(
+            self.home,
+            state=self.state,
+            components=("codex", "notifications"),
+        )
+        self.assertFalse(
+            any(change.path == removed.resolve() for change in plan_without_manifest.changes)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

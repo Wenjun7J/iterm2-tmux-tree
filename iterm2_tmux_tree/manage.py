@@ -133,8 +133,11 @@ def _has_legacy_ownership(directory, kind, plan):
         return True
     filename = "config.toml" if kind == "codex" else "settings.json"
     notify_state = plan.json(plan.state / "notifications-install.json", {})
+    if notify_state.get("status") not in ("installed", "installing"):
+        return False
     recorded = notify_state.get("profiles", {})
-    return str((directory / filename).resolve()) in recorded
+    entry = recorded.get(str((directory / filename).resolve()))
+    return bool(isinstance(entry, dict) and entry.get("fields"))
 
 
 def load_profiles(path, home, plan=None):
@@ -211,7 +214,11 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
                 for directory in discovered[kind]:
                     if directory.resolve() in known:
                         continue
-                    if not explicit_catalog and _has_legacy_ownership(directory, kind, plan):
+                    if (
+                        not previous
+                        and not explicit_catalog
+                        and _has_legacy_ownership(directory, kind, plan)
+                    ):
                         profiles[kind].append(directory)
                         known.add(directory.resolve())
                     elif kind in components or "notifications" in components:

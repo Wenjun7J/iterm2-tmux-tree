@@ -139,7 +139,22 @@ base_url = "http://127.0.0.1:1234"
         self.assertTrue(primary.is_symlink())
         self._configure(uninstall=True)
         self.assertEqual(codex_title.load_toml(self.path.read_text()), {"tui": {"notifications": True}})
-        self.assertEqual(codex_title.load_toml(actual.read_text()), {"model": "synthetic", "tui": {}})
+        self.assertEqual(codex_title.load_toml(actual.read_text()), {"model": "synthetic"})
+        self.assertEqual(actual.read_text(), 'model = "synthetic"\n')
+
+    def test_uninstall_removes_created_empty_tui_header_and_preserves_commented_tui(self):
+        minimal = self.home / ".codex-minimal/config.toml"
+        minimal.parent.mkdir()
+        minimal.write_text('model = "m"\n')
+        commented = self.home / ".codex-commented/config.toml"
+        commented.parent.mkdir()
+        commented.write_text('[tui]\n# keep user comment\n')
+
+        self._configure(profiles=[minimal.parent, commented.parent])
+        self.assertIn("[tui]", minimal.read_text())
+        self._configure(uninstall=True, profiles=[minimal.parent, commented.parent])
+        self.assertEqual(minimal.read_text(), 'model = "m"\n')
+        self.assertEqual(commented.read_text(), '[tui]\n# keep user comment\n')
 
     def test_explicit_profile_and_multiline_strings_with_fake_headers(self):
         custom = self.home / "custom profile"

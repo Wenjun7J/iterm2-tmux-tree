@@ -115,6 +115,7 @@ class TestAgyTitleInstallation(unittest.TestCase):
                          {k: v for k, v in self.original.items() if k != "title"})
         self.assertTrue(installed["title"]["enabled"])
         command = shlex.split(installed["title"]["command"])
+        self.assertEqual(command[0], "python3")
         self.assertEqual(Path(command[1]), Path(agy_title.__file__).resolve())
         result = subprocess.run(command, input='{"agent_state":"working"}', text=True,
                                 capture_output=True, check=True, timeout=5)
@@ -160,6 +161,14 @@ class TestAgyTitleInstallation(unittest.TestCase):
         self._configure(uninstall=True)
         self.assertTrue(self.path.is_symlink())
         self.assertEqual(json.loads(target.read_text()), self.original)
+
+    def test_title_command_does_not_bake_ephemeral_sys_executable(self):
+        with patch.object(agy_title.sys, "executable", "/tmp/ephemeral-conda/bin/python3"):
+            self._configure()
+        installed = json.loads(self.path.read_text())
+        command = shlex.split(installed["title"]["command"])
+        self.assertEqual(command[0], "python3")
+        self.assertNotIn("ephemeral-conda", installed["title"]["command"])
 
 
 if __name__ == "__main__":

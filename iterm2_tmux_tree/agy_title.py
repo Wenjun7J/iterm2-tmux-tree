@@ -45,7 +45,7 @@ def format_title(data: Any) -> str:
 
 def plan_profiles(plan, home: Path, *, uninstall: bool = False, profiles=None) -> None:
     """Add title changes to a shared read-only plan."""
-    command = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    command = shlex.join(["python3", str(Path(__file__).resolve())])
     if profiles is None:
         paths = sorted((home / ".gemini").glob("antigravity-cli*/settings.json"))
     else:

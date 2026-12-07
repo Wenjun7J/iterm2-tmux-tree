@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 if __package__:
     from . import codex_title, manage
@@ -32,6 +33,20 @@ SOURCE_BLOCK = ('\n# BEGIN iterm2-tmux-tree notifications\n'
                 'source-file ~/.config/tmux/agent-notify.conf\n'
                 '# END iterm2-tmux-tree notifications\n')
 WAIT_NOTIFICATIONS = ["approval-requested", "plan-mode-prompt", "async-question"]
+CALLBACK_PYTHON = "python3"
+LAUNCHD_PYTHONS = (
+    "/usr/bin/python3",
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+)
+
+
+def launchd_python():
+    """Return a stable system Python path for launchd rather than an ephemeral venv/conda binary."""
+    for candidate in LAUNCHD_PYTHONS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return CALLBACK_PYTHON
 
 
 def field(data, key):
@@ -99,11 +114,14 @@ def plan_configuration(plan, home, *, uninstall=False, profiles=None):
                 if old is None or current != old["installed"]:
                     continue
                 desired = old["before"]
+                records.pop(name, None)
             else:
                 desired = {"present": True, "value": value}
                 before = old["before"] if old and current == old["installed"] else current
                 records[name] = {"table": table, "key": key, "before": before, "installed": desired}
             grouped.setdefault(table, {})[key] = desired["value"] if desired["present"] else None
+        if uninstall and not records:
+            manifest["profiles"].pop(str(path), None)
         if kind == "codex":
             for table, values in grouped.items():
                 current_table = data.get(table, {}) if table else data
@@ -131,11 +149,13 @@ def plan_configuration(plan, home, *, uninstall=False, profiles=None):
         plan.write_text(path, text)
 
     if uninstall:
-        for name, record in manifest["profiles"].items():
+        for name, record in list(manifest["profiles"].items()):
             if Path(name).is_file():
                 profile(Path(name), record["kind"], [
                     (entry["table"], entry["key"], None) for entry in record["fields"].values()
                 ])
+            else:
+                manifest["profiles"].pop(name, None)
         for name, record in manifest["files"].items():
             path = Path(name)
             if plan.current(path) == record["installed"]:
@@ -168,7 +188,7 @@ def plan_configuration(plan, home, *, uninstall=False, profiles=None):
             elif enabled is not False:
                 enabled = WAIT_NOTIFICATIONS
             profile(path, "codex", [
-                ("", "notify", [sys.executable, str(home / ".config/tmux/agent-notify.py"),
+                ("", "notify", [CALLBACK_PYTHON, str(home / ".config/tmux/agent-notify.py"),
                                  "--codex-home", str(path.parent), "codex"]),
                 ("tui", "notifications", enabled),
                 ("tui", "notification_method", "bel"),
@@ -200,7 +220,7 @@ def plan_configuration(plan, home, *, uninstall=False, profiles=None):
             plist = plistlib.dumps({
                 "Label": EXPIRY_LABEL,
                 "ProgramArguments": [
-                    sys.executable,
+                    launchd_python(),
                     str(home / ".config/tmux/agent-notify.py"),
                     "expire",
                     str(EXPIRY_MINUTES),
@@ -234,7 +254,7 @@ def activate(home):
         if config.exists():
             subprocess.run([tmux, "source-file", str(config)], check=True)
         else:
-            # Fresh uninstall: do not leave callbacks pointing at a removed script.
+            # Fresh uninstall: best-effort live tmux cleanup so option quirks never block removal.
             hooks = (
                 "alert-bell",
                 "session-window-changed",
@@ -246,7 +266,7 @@ def activate(home):
                     [tmux, "show-hooks", "-g", hook], capture_output=True, text=True
                 ).stdout
                 if "agent-notify.py" in value:
-                    subprocess.run([tmux, "set-hook", "-gu", hook + "[90]"], check=True)
+                    subprocess.run([tmux, "set-hook", "-gu", hook + "[90]"], capture_output=True)
             bindings = subprocess.run(
                 [tmux, "list-keys", "-T", "prefix"], capture_output=True, text=True
             ).stdout
@@ -256,20 +276,32 @@ def activate(home):
                 words = shlex.split(line)
                 key = words[words.index("-T") + 2]
                 if key in ("a", "A"):
-                    subprocess.run([tmux, "unbind-key", key], check=True)
+                    subprocess.run([tmux, "unbind-key", key], capture_output=True)
                 elif key in ("s", "w"):
-                    subprocess.run([tmux, "bind-key", key, "choose-tree", "-Z" + key], check=True)
+                    subprocess.run(
+                        [tmux, "bind-key", key, "choose-tree", "-Z" + key],
+                        capture_output=True,
+                    )
             right = subprocess.run(
                 [tmux, "show-options", "-gqv", "status-right"],
                 capture_output=True,
                 text=True,
             ).stdout
             if "@agent_notify_original_status_right" in right:
-                for option in ("status-right", "status-right-length"):
-                    original = "@agent_notify_original_" + option.replace("-", "_")
+                subprocess.run(
+                    [tmux, "set-option", "-gF", "status-right",
+                     "#{@agent_notify_original_status_right}"],
+                    capture_output=True,
+                )
+                saved_length = subprocess.run(
+                    [tmux, "show-options", "-gqv", "@agent_notify_original_status_right_length"],
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                if saved_length.isdigit():
                     subprocess.run(
-                        [tmux, "set-option", "-gF", option, "#{" + original + "}"],
-                        check=True,
+                        [tmux, "set-option", "-g", "status-right-length", saved_length],
+                        capture_output=True,
                     )
             for option in (
                 "original_status_right",
@@ -280,16 +312,40 @@ def activate(home):
                 "desktop",
                 "terminal",
             ):
-                subprocess.run([tmux, "set-option", "-gu", "@agent_notify_" + option], check=True)
+                subprocess.run(
+                    [tmux, "set-option", "-gu", "@agent_notify_" + option],
+                    capture_output=True,
+                )
     if sys.platform == "darwin":
         domain = f"gui/{os.getuid()}"
         service = domain + "/" + EXPIRY_LABEL
         probe = subprocess.run(["launchctl", "print", service], capture_output=True)
         if probe.returncode == 0:
-            subprocess.run(["launchctl", "bootout", service], check=True)
+            bootout = subprocess.run(["launchctl", "bootout", service], capture_output=True)
+            if bootout.returncode != 0:
+                still_loaded = subprocess.run(["launchctl", "print", service], capture_output=True)
+                if still_loaded.returncode == 0:
+                    raise subprocess.CalledProcessError(
+                        bootout.returncode, bootout.args, bootout.stdout, bootout.stderr
+                    )
         plist = home / "Library/LaunchAgents" / (EXPIRY_LABEL + ".plist")
         if plist.exists():
-            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+            result = subprocess.run(
+                ["launchctl", "bootstrap", domain, str(plist)], capture_output=True
+            )
+            if result.returncode != 0:
+                for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+                    time.sleep(delay)
+                    result = subprocess.run(
+                        ["launchctl", "bootstrap", domain, str(plist)],
+                        capture_output=True,
+                    )
+                    if result.returncode == 0:
+                        break
+                else:
+                    raise subprocess.CalledProcessError(
+                        result.returncode, result.args, result.stdout, result.stderr
+                    )
 
 
 def main():

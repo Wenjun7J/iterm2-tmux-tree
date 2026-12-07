@@ -50,17 +50,47 @@ def _statements(text: str) -> Iterable[str]:
             break
 
 
+def _strip_empty_tui_headers(output: List[str]) -> bool:
+    """Remove empty, comment-free ``[tui]`` headers left behind after removing keys."""
+    removed = False
+    idx = 0
+    while idx < len(output):
+        stmt = output[idx]
+        if stmt.lstrip().startswith("[") and load_toml(stmt) == {"tui": {}}:
+            end = idx + 1
+            while end < len(output) and not output[end].lstrip().startswith("["):
+                end += 1
+            if all(not item.strip() for item in output[idx + 1 : end]):
+                start = idx - 1 if idx > 0 and output[idx - 1] == "\n" else idx
+                del output[start:end]
+                removed = True
+                idx = start
+                continue
+        idx += 1
+    return removed
+
+
 def patch_config(text: str, table: str, updates: Dict[str, Any]) -> str:
     """Patch owned root/[tui] keys; None removes a key. Preserve all other settings."""
     if table not in ("", "tui"):
         raise ValueError("Only root and tui settings are supported")
-    expected = copy.deepcopy(load_toml(text))
-    destination = expected.setdefault(table, {}) if table else expected
+    initial = load_toml(text)
+    had_table = (not table) or (table in initial)
+    expected = copy.deepcopy(initial)
+    if table:
+        destination = dict(expected.get(table, {}))
+    else:
+        destination = expected
     for key, value in updates.items():
         if value is None:
             destination.pop(key, None)
         else:
             destination[key] = value
+    if table:
+        if destination or had_table:
+            expected[table] = destination
+        else:
+            expected.pop(table, None)
     output: List[str] = []
     current = ""
     found = not table
@@ -92,9 +122,21 @@ def patch_config(text: str, table: str, updates: Dict[str, Any]) -> str:
             output.append(statement)
     if current == table:
         append_remaining()
-    if not found:
+    if not found and any(value is not None for value in remaining.values()):
         output.append("\n[" + table + "]\n")
         append_remaining()
+    if (
+        table == "tui"
+        and any(value is None for value in updates.values())
+        and expected.get("tui") == {}
+        and _strip_empty_tui_headers(output)
+    ):
+        has_tui_header = any(
+            stmt.lstrip().startswith("[") and load_toml(stmt) == {"tui": {}}
+            for stmt in output
+        )
+        if not has_tui_header:
+            expected.pop("tui", None)
     result = "".join(output)
     if load_toml(result) != expected:
         raise ValueError("Cannot safely edit configuration without changing unrelated settings")
