@@ -52,7 +52,7 @@ Unified profile management, read-only checks, dry-runs and checkpoint recovery a
    ```
 
    `install.sh` performs four actions:
-   - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
+   - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`, `OpenTmuxDashboardIfHiddenWindows=false`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
    - Symlinks `tmux_tree_autolaunch.py` into `~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py`.
    - Configures native working-state titles for the Codex and agy directories in `profiles.json`, preserving status lines, notification callbacks, permissions and other settings.
    - Installs notification callbacks and tmux hooks through the existing compatibility paths, and takes over the existing notification-expiry LaunchAgent. Custom third-party Codex callbacks are preserved.
