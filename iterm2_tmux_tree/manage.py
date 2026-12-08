@@ -193,6 +193,8 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
         }
     else:
         catalog_path = catalog or (ROOT / "profiles.json")
+        if explicit_catalog and not catalog_path.is_file():
+            raise ValueError(f"Explicit profile catalog does not exist: {catalog_path}")
         if catalog_path.is_file():
             profiles = load_profiles(catalog_path, home, plan)
         else:
@@ -392,6 +394,8 @@ def main(argv=None):
         catalog = args.profiles.expanduser().resolve() if hasattr(args, "profiles") else None
         if args.command == "profiles":
             catalog_path = catalog or (ROOT / "profiles.json")
+            if catalog is not None and not catalog_path.is_file():
+                raise ValueError(f"Explicit profile catalog does not exist: {catalog_path}")
             listed = (
                 load_profiles(catalog_path, home)
                 if catalog_path.is_file()
