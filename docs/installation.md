@@ -1,9 +1,9 @@
 # 统一安装与配置管理
 
 `tmux_tree.py` 是 `iterm2-tmux-tree` 的统一管理入口，要求 Python 3.11+。
-它管理已迁移的 agy/Codex 标题、通知配置与兼容链接、通知清理任务、
-iTerm2 AutoLaunch 入口及本项目推荐的四项偏好设置。
-agy 底部状态栏、Codex 底部状态栏模板和 tmux 基础配置继续保持现状。
+它统一管理 agy/Codex 标题、底部状态栏、Codex 输入兼容配置、通知与清理任务，
+以及 iTerm2 AutoLaunch 入口和四项偏好设置。原 `agent-dev` 的 tmux 基础配置
+也已迁入；普通用户的自定义 tmux 配置只在显式选择 preset 时启用。
 
 ## 常用命令
 
@@ -40,7 +40,8 @@ python3 tmux_tree.py uninstall            # 按归属记录恢复设置
 ```
 
 条目是 profile 目录，支持相对于 `--home` 的路径或绝对路径。不展开通配符；
-不存在的 profile 会显示提示并跳过，不创建账号配置，也不会改动清单之外的账号。
+不存在的 profile 会显示提示并跳过，不创建账号配置。显式清单限定安装范围；
+缺省清单首次迁移时可接管已有归属记录的旧 profile，并提示未被纳入清单的新账号。
 使用 `--profiles /path/to/profiles.json` 可换用自己的清单。
 显式指定的清单必须存在；路径拼错会直接报错，不会退回自动发现并扩大修改范围。
 卸载会合并历史受管理 profile 列表，避免清单移除条目后遗留本项目的设置。
@@ -52,8 +53,19 @@ python3 tmux_tree.py install --component codex --profile /path/to/codex-home
 python3 tmux_tree.py check --component agy
 ```
 
-组件名称为 `agy`、`codex`、`notifications`、`iterm`；默认包含全部组件。
-可以重复使用 `--component`。`--profile` 仅适用于单个 agy/Codex 组件。
+| 组件 | 管理内容 |
+| --- | --- |
+| `agy` / `codex` | 原有标题接入，仍保持 title-only 行为 |
+| `agy-footer` | agy 底部状态栏、账号绑定及旧目录兼容入口 |
+| `codex-display` | Codex 底部状态栏、颜色及 Cockpit 输入兼容设置 |
+| `notifications` | 完成回调、BEL、桌面通知及清理任务 |
+| `iterm` | AutoLaunch 和 iTerm2 偏好设置（macOS） |
+| `tmux` | 可选的鼠标、剪贴板、边框和编号 preset |
+
+默认启用标题、footer/display、通知及平台适用的 iTerm2 配置；`tmux` 只在发现已知旧链接或已安装 preset 时自动接管，
+也可以用 `--component tmux` 显式启用。可以重复使用 `--component`。
+`--profile` 适用于单个标题或 footer/display 组件。
+同一账号的标题和 footer 分别记录归属，卸载其中一个不会丢失另一个的历史 profile 信息。
 自定义第三方 Codex `notify` 回调继续保留，通知安装不会覆盖它。
 
 ## 完整计划与回滚
@@ -61,6 +73,8 @@ python3 tmux_tree.py check --component agy
 各组件先生成纯读取计划，再一次性执行。后一个组件会读取前一个组件尚未落盘的结果，
 因此同一个 `config.toml` 内的标题与通知修改会合并为一次写入。
 所有配置解析、路径和冲突检查都在写入前完成。
+安装、回滚和恢复还会校验物理父目录路由；目录在操作中被移动或重定向时会停止写入，
+保留冲突检查点，避免沿新符号链接修改其他位置。
 
 每次实际变更生成一个私有检查点：
 
@@ -91,9 +105,14 @@ python3 tmux_tree.py restore ~/.local/state/iterm2-tmux-tree/backups/<检查点�
   若操作后文件或偏好有变化，则在任何写入前停止。成功恢复还会生成一个可撤销此次恢复的检查点。
 - **uninstall** 依据字段归属撤销本项目的设置，保留后来修改的其他账号配置和用户自定义项。
 
-旧 `agent-dev` 的历史备份保持原样，仍使用旧项目的 `agent_dev.py restore` 恢复。
-新入口只恢复它自己的全局检查点，不会把旧格式误当作新格式执行。
-迁移后日常安装使用新入口；重跑旧 `agent-dev` 安装器仍可能覆盖已迁移的链接和配置。
+旧 `agent-dev` 的历史备份由同一 `restore` 命令识别，详情见
+[历史检查点兼容](legacy-backups.md)。旧原件不会被修改或消耗；恢复前会检查全部目标和备份，
+并生成可撤销恢复的反向检查点。旧目录备份可能包含完整账号配置，保存在私有
+`legacy-restores` 目录，不参与新 delta 检查点的自动清理。
+
+本次配套更新的 `agent-dev`（提交 `3241f9a`）将旧 `agent_dev.py` 和通知入口退役为转发，不再独立写配置。
+保留兼容入口可以让缓存了旧命令的 agent、历史通知继续工作；后续开发和安装以主项目为准。
+另一份尚未更新的旧仓库仍可能独立写配置，不应再用它安装。
 
 ## 隔离与运行时
 
@@ -108,6 +127,7 @@ python3 tmux_tree.py install --skip-runtime
 
 `--skip-runtime` 跳过 tmux/launchd 激活，不影响计划中的持久化配置写入。
 在真实 macOS home 上，安装成功后会重载通知 hooks 和清理任务；不会切换窗口或向终端输入命令。
+基础 preset 的运行时设置通过 `reload` 加载完整 `.tmux.conf`，保留用户覆盖的顺序。
 侧边栏代码更新使用 `restart`；新启动的 agent 会读取更新后的 profile 配置。
 卸载后仍需在 iTerm2 Scripts → Manage 停止 Tree 脚本，才能卸载运行中的侧边栏。
 
@@ -120,3 +140,6 @@ python3 -m unittest discover -s tests -v
 安装测试使用临时 home 和模拟偏好后端，覆盖计划无写入、跨组件修改合并、
 中途失败回滚、恢复冲突、损坏备份、符号链接更换、profile 清单和重复安装/卸载。
 不向用户正在使用的 tmux 会话发送测试通知或导航操作。
+
+组件细节：[agy footer](../agy/README.md)、[Codex display](../codex/README.md)、
+[tmux preset](tmux-preset.md)。

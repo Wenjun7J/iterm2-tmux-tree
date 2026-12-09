@@ -96,7 +96,11 @@ terminal_title = ["project"]
         self.assertEqual(data["approval_policy"], "on-request")
         self.assertEqual(data["api_token"], "synthetic-private-value")
         self.assertIn("--codex-home", data["notify"])
-        self.assertEqual(json.loads(self.agy.read_text())["statusLine"], {"command": "old-footer"})
+        footer = json.loads(self.agy.read_text())["statusLine"]
+        self.assertIn("token_statusline.py", footer["command"])
+        self.assertIn("--settings", footer["command"])
+        self.assertEqual(footer["type"], "command")
+        self.assertTrue(footer["enabled"])
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
         self.assertEqual((backup / "manifest.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.plan().changes, [])
@@ -257,7 +261,8 @@ terminal_title = ["project"]
         self.assertEqual(load_toml(self.codex.read_text())["tui"]["terminal_title"], TITLE_ITEMS)
         manifest = json.loads((self.state / "installation.json").read_text())
         self.assertIn("codex", manifest["components"])
-        self.assertEqual(manifest["profiles"]["codex"], [str(self.codex.parent)])
+        self.assertEqual(manifest["component_profiles"]["codex"]["codex"], [str(self.codex.parent)])
+        self.assertEqual(set(manifest["profiles"]["codex"]), {str(self.codex.parent), str(account2.parent)})
         with contextlib.redirect_stdout(output):
             rc = manage.main(
                 [*common, "--component", "codex", "--profile", str(self.codex.parent), "uninstall"]
@@ -265,7 +270,8 @@ terminal_title = ["project"]
         self.assertEqual(rc, 0)
         manifest = json.loads((self.state / "installation.json").read_text())
         self.assertNotIn("codex", manifest["components"])
-        self.assertEqual(manifest["profiles"]["codex"], [])
+        self.assertNotIn("codex", manifest["component_profiles"])
+        self.assertEqual(set(manifest["profiles"]["codex"]), {str(self.codex.parent), str(account2.parent)})
         with contextlib.redirect_stdout(output):
             rc = manage.main(
                 [*common, "--component", "agy", "--profile", str(agy2.parent), "uninstall"]
@@ -367,8 +373,9 @@ terminal_title = ["project"]
         self.assertIn("requires macOS", result.stderr)
         self.assertEqual(files_under(self.home), files_under(self.home))
         self.assertFalse(self.state.exists())
-        self.assertEqual(manage.default_components("linux"), ("agy", "codex", "notifications"))
-        self.assertEqual(manage.default_components("darwin"), manage.COMPONENTS)
+        self.assertEqual(manage.default_components("linux"),
+                         ("agy", "codex", "agy-footer", "codex-display", "notifications"))
+        self.assertEqual(manage.default_components("darwin"), manage.DEFAULT_COMPONENTS)
         with patch.object(notification_setup.sys, "platform", "linux"):
             plan = engine.Plan(self.home, state=self.state)
             notification_setup.plan_configuration(plan, self.home)

@@ -33,6 +33,7 @@ Zero external PyPI dependencies: runs directly inside iTerm2's bundled Python AP
   - Inside choose-tree navigation: `j`/`k` or `↑`/`↓` move, `h`/`l` or `←`/`→` or `Space` fold/unfold, `s`/`w`/`A` switch views, `a` jump to next `ATTN`, `,`/`r`/`$` rename highlighted target, `0`–`9` instant jump, `/` live filter, `Enter` select, `q`/`Esc` cancel.
 - **Fixed Session Order with Drag-to-Reorder**: Sessions keep their position instead of jumping to the top when activated or when their status changes; new sessions are appended at the bottom. Drag a session row to move it — the order is stored per session in the tmux option `@tmux_tree_order`, so the sidebar, keyboard navigation and `0`–`9` shortcuts all follow it.
 - **Quick Tree Controls**: Search/filter input, `s`/`w` collapse/expand buttons, `All` / `Work` / `Attn` filter pills, show/hide native tabs (`◉`/`◎`), create new window (`+`), and inline rename (`✎`).
+- **Unified Agent Configuration**: Includes agy footer metrics/estimates, Codex footer and input settings, optional native tmux presets, and conflict-safe recovery of legacy `agent-dev` checkpoints. See [configuration management](docs/installation.md).
 
 ## Requirements
 
@@ -51,11 +52,12 @@ Unified profile management, read-only checks, dry-runs and checkpoint recovery a
    ./install.sh
    ```
 
-   `install.sh` performs four actions:
+   `install.sh` delegates to `tmux_tree.py install`:
    - Configures recommended iTerm2 preferences (`OpenTmuxWindowsIn=2`, `AutoHideTmuxClientSession=true`, `TmuxDashboardLimit=100`, `OpenTmuxDashboardIfHiddenWindows=false`) so `tmux -CC` opens as tabs inside your existing window instead of spawning popups.
    - Symlinks `tmux_tree_autolaunch.py` into `~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py`.
    - Configures native working-state titles for the Codex and agy directories in `profiles.json`, preserving status lines, notification callbacks, permissions and other settings.
    - Installs notification callbacks and tmux hooks through the existing compatibility paths, and takes over the existing notification-expiry LaunchAgent. Custom third-party Codex callbacks are preserved.
+   - Migrates agy's footer and Codex's display/input templates while preserving account policy. Known legacy tmux base-config links are migrated automatically; custom configurations retain their content and precedence.
 
 2. Enable iTerm2's Python API:
    - Open **iTerm2 → Settings (`Cmd+,`) → General → Magic → Enable Python API**.
@@ -105,8 +107,8 @@ leaving its status line and notifications unchanged. The prior title setting is 
 `.iterm2-tmux-tree-title.json` next to each profile's `settings.json` (not the full account
 configuration). Reinstallation is idempotent; uninstallation restores only title settings
 that still match what this project installed and preserves subsequent user edits. During
-migration, rerunning the older `agent-dev` installer can reclaim the title command; rerun
-this project's title installer to switch it back.
+migration, old `agent-dev` entrypoints forward to this project's manager. The original
+`agy` component remains title-only; `agy-footer` manages the bottom status line separately.
 
 References: [agy title command](https://antigravity.google/docs/cli/title/),
 [native state fields](https://antigravity.google/docs/cli/statusline/#available-json-fields),
@@ -185,8 +187,8 @@ python3 iterm2_tmux_tree/notification_setup.py --install
 This retargets `~/.config/tmux/agent-notify.py` and `agent-notify.conf` to this repository.
 Already-running agents that cached the old callback path use the new implementation on
 their next callback, without a restart. The existing `~/.tmux.conf` notification source
-line is reused; a marked source block is added only when missing. tmux base settings and
-agy's footer/status-line scripts are not migrated.
+line is reused; a marked source block is added only when missing. Native tmux base settings
+and footer scripts are handled by their separate preset/display components.
 
 The LaunchAgent keeps the compatibility label `local.agent-dev.notification-expiry` and
 is replaced in place, avoiding duplicate jobs. Its implementation and installation are now
@@ -207,8 +209,8 @@ Use `--home /temporary/home --skip-runtime` for isolated installation checks. Fo
 home, live tmux/launchd activation is always skipped. On the real macOS home, installation
 reloads notification hooks and replaces the LaunchAgent; it does not switch live windows or
 send test notifications. Errors are logged to `~/.local/state/iterm2-tmux-tree/agent-notify.log`.
-Avoid rerunning the older `agent-dev` installer after migration, as it can reclaim the legacy
-symlinks; this project's installer can reapply ownership.
+The companion `agent-dev` retirement update (`3241f9a`) forwards old commands to this
+project. Do not rerun an older checkout that still contains the independent installer.
 
 ### Notification Clicks and Read Acknowledgements
 
@@ -256,7 +258,11 @@ iterm2_tmux_tree/
 ├── models.py                Typed dataclasses for Pane, Window, Session, TreeSnapshot
 ├── parser.py                tmux format parser, ID normalizer, WORKING & ATTN rollup logic
 ├── agy_title.py             Native agy state -> terminal title, profile install/uninstall
+├── agy_footer.py            agy bottom status-line configuration and old-path migration
 ├── codex_title.py           Native Codex title configuration, profile install/uninstall
+├── codex_display.py         Codex footer/input template and field-level ownership
+├── tmux_preset.py           Optional native tmux settings and legacy config migration
+├── legacy_backup.py         Conflict-safe legacy archive recovery with inverse checkpoints
 ├── notifications.py         Completion/BEL callbacks, desktop banners, seen/expiry handling
 ├── notification_setup.py    Notification profiles, compatibility links and LaunchAgent
 ├── notification_ipc.py      Private click handoff, daemon discovery and server identity

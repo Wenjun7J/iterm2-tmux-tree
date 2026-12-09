@@ -11,12 +11,6 @@ import shlex
 import sys
 from typing import Any
 
-if __package__:
-    from . import manage
-else:
-    import manage
-
-
 BACKUP_NAME = ".iterm2-tmux-tree-title.json"
 
 
@@ -99,6 +93,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     if args.install or args.uninstall or args.check:
+        if not __package__:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from iterm2_tmux_tree import manage
         command = "check" if args.check else "uninstall" if args.uninstall else "install"
         options = ["--home", str(args.home), "--component", "agy"]
         for profile in args.profile or []:

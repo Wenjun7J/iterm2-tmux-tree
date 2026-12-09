@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import time
 from typing import Any, Callable, Optional, Set
@@ -29,6 +30,36 @@ def state_directory(home: Path) -> Path:
     else:
         base = home / ".local/state"
     return base / "iterm2-tmux-tree"
+
+
+def _parent_route(path: Path) -> dict:
+    """Freeze the physical parent, without restricting legitimate external profiles."""
+    parent = path.parent.resolve()
+    route = {"path": str(parent)}
+    try:
+        info = parent.stat()
+    except FileNotFoundError:
+        return route
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"Configuration parent is not a directory: {path}")
+    route.update(device=info.st_dev, inode=info.st_ino)
+    return route
+
+
+def _check_parent_route(path: Path, expected: dict, phase: str) -> None:
+    if (not isinstance(expected, dict) or not isinstance(expected.get("path"), str)
+            or (("device" in expected) != ("inode" in expected))
+            or ("device" in expected and (type(expected["device"]) is not int or type(expected["inode"]) is not int))):
+        raise ValueError(f"Invalid checkpoint parent route: {path}")
+    current = _parent_route(path)
+    if current["path"] != expected["path"] or (
+        "device" in expected and any(current.get(key) != expected[key] for key in ("device", "inode"))
+    ):
+        raise ValueError(f"Parent directory changed during {phase}: {path}")
+    # New directories are allowed. Once this transaction observes them, keep their
+    # identity too, so rollback cannot silently use a replacement directory.
+    if "device" not in expected and "device" in current:
+        expected.update(device=current["device"], inode=current["inode"])
 
 
 def snapshot(path: Path) -> dict:
@@ -174,6 +205,10 @@ def _prune_backups(
             data = json.loads(receipt_path.read_text())
         except (OSError, ValueError):
             continue
+        # Legacy agent-dev archives use some of the same status names. They are
+        # immutable recovery inputs, not this engine's rolling delta checkpoints.
+        if data.get("version") != 1 or "operation" not in data or "home" not in data:
+            continue
         if data.get("status") not in ("applied", "rolled_back", "restored"):
             continue
         created_at = data.get("created_at")
@@ -235,6 +270,7 @@ class Plan:
         self.state = state or state_directory(home)
         self.preferences = preferences
         self.original = {}
+        self.parent_routes = {}
         self.pending = {}
         self.preference_changes = {}
         self.preference_original = {}
@@ -243,15 +279,40 @@ class Plan:
     def current(self, path: Path) -> dict:
         """Return the pending snapshot for ``path``, reading and caching disk state once."""
         if path not in self.original:
-            self.original[path] = snapshot(path)
+            route = _parent_route(path)
+            value = snapshot(path)
+            _check_parent_route(path, route, "planning")
+            self.parent_routes[path] = route
+            self.original[path] = value
         return copy.deepcopy(self.pending.get(path, self.original[path]))
 
     def follow(self, path: Path) -> Path:
-        """Record any symlink at ``path`` for preflight validation and return its resolved path."""
-        # Also validate a profile symlink, not just the file it pointed to at planning time.
-        if path.is_symlink():
-            self.current(path)
-        return path.resolve()
+        """Resolve links against the pending plan, while observing original link targets."""
+        path = Path(path).absolute()
+        for _ in range(40):
+            if path in self.pending and self.pending[path]["kind"] != "link":
+                return path
+            current = Path(path.anchor)
+            parts = path.parts[1:]
+            redirected = False
+            for index, part in enumerate(parts):
+                if part == "..":
+                    current = current.parent
+                    continue
+                current /= part
+                value = self.pending.get(current)
+                if value is None and current.is_symlink():
+                    value = self.current(current)
+                if value is not None and value["kind"] == "link":
+                    target = Path(value["target"])
+                    if not target.is_absolute():
+                        target = current.parent / target
+                    path = target.joinpath(*parts[index + 1:]).absolute()
+                    redirected = True
+                    break
+            if not redirected:
+                return current
+        raise ValueError(f"Symlink cycle in installation plan: {path}")
 
     def text(self, path: Path, default: Optional[str] = None) -> str:
         """Return UTF-8 text for ``path`` from the plan, or ``default`` if absent."""
@@ -306,6 +367,7 @@ class Plan:
     def validate(self) -> None:
         """Verify that no observed files or preferences changed since planning began."""
         for path, before in self.original.items():
+            _check_parent_route(path, self.parent_routes[path], "planning")
             if snapshot(path) != before:
                 raise ValueError(f"Configuration changed during planning: {path}")
         for key, before in self.preference_original.items():
@@ -345,6 +407,7 @@ def apply(
         entries = [
             {
                 "path": str(c.path),
+                "parent_route": copy.deepcopy(plan.parent_routes[c.path]),
                 "before": encode_before(c.before, c.after),
                 "before_fingerprint": fingerprint(c.before),
                 "after": fingerprint(c.after),
@@ -366,11 +429,14 @@ def apply(
         prefs_applied = []
         runtime_started = False
         try:
-            for change in changes:
+            for index, change in enumerate(changes):
+                _check_parent_route(change.path, plan.parent_routes[change.path], "installation")
                 if snapshot(change.path) != change.before:
                     raise ValueError(f"Configuration changed during installation: {change.path}")
                 applied.append(change)
                 write_fn(change.path, change.after)
+                _check_parent_route(change.path, plan.parent_routes[change.path], "installation")
+                entries[index]["parent_route"] = copy.deepcopy(plan.parent_routes[change.path])
             for key, entry in plan.preference_changes.items():
                 if plan.preferences.read(key) != entry["before"]:
                     raise ValueError(f"iTerm2 preference changed during installation: {key}")
@@ -394,9 +460,11 @@ def apply(
                     failures.append(key)
             for change in reversed(applied):
                 try:
+                    _check_parent_route(change.path, plan.parent_routes[change.path], "rollback")
                     if snapshot(change.path) not in (change.before, change.after):
                         raise ValueError("File changed after write")
                     write_fn(change.path, change.before)
+                    _check_parent_route(change.path, plan.parent_routes[change.path], "rollback")
                 except Exception:
                     failures.append(str(change.path))
             if runtime_started and rollback_runtime:
@@ -444,7 +512,12 @@ def restore_backup(
             if not matches:
                 raise ValueError(f"Restore stopped: backup content changed: {entry['path']}")
         path = Path(entry["path"])
+        route = copy.deepcopy(entry.get("parent_route"))
+        if "parent_route" in entry:
+            _check_parent_route(path, route, "restore")
         current = plan.current(path)
+        if "parent_route" in entry:
+            _check_parent_route(path, route, "restore")
         current_fp = fingerprint(current)
         if current_fp == entry["after"]:
             try:

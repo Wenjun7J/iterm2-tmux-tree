@@ -9,21 +9,27 @@ import math
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 
 if __package__:
-    from . import agy_title, codex_title, notification_setup
+    from . import agy_footer, agy_title, codex_display, codex_title, legacy_backup, notification_setup, tmux_preset
     from .installation import Plan, apply, restore_backup, state_directory
 else:
-    import agy_title
-    import codex_title
-    import notification_setup
-    from installation import Plan, apply, restore_backup, state_directory
+    # Native title commands execute a package file directly. Import the other
+    # planners under the package name so their relative imports keep working.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from iterm2_tmux_tree import agy_footer, agy_title, codex_display, codex_title, legacy_backup, notification_setup, tmux_preset
+    from iterm2_tmux_tree.installation import Plan, apply, restore_backup, state_directory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPONENTS = ("agy", "codex", "notifications", "iterm")
+COMPONENTS = ("agy", "codex", "agy-footer", "codex-display", "notifications", "iterm", "tmux")
+DEFAULT_COMPONENTS = tuple(component for component in COMPONENTS if component != "tmux")
+PROFILE_COMPONENTS = {"agy": "agy", "agy-footer": "agy", "codex": "codex", "codex-display": "codex"}
+COMPONENT_FAMILIES = {component: (kind,) for component, kind in PROFILE_COMPONENTS.items()}
+COMPONENT_FAMILIES["notifications"] = ("codex", "agy")
 PREFERENCES = {"OpenTmuxWindowsIn": 2, "AutoHideTmuxClientSession": True,
                "TmuxDashboardLimit": 100, "OpenTmuxDashboardIfHiddenWindows": False}
 
@@ -32,8 +38,8 @@ def default_components(platform=None):
     """Return the default component set for the target platform."""
     target = sys.platform if platform is None else platform
     if target == "darwin":
-        return COMPONENTS
-    return ("agy", "codex", "notifications")
+        return DEFAULT_COMPONENTS
+    return tuple(component for component in DEFAULT_COMPONENTS if component != "iterm")
 
 
 def _plist_fragment(value):
@@ -131,6 +137,14 @@ def discover_profiles(home):
 def _has_legacy_ownership(directory, kind, plan):
     if (directory / agy_title.BACKUP_NAME).is_file():
         return True
+    if kind == "codex" and (directory / codex_display.BACKUP_NAME).is_file():
+        return True
+    if kind == "agy":
+        footer = plan.json(plan.state / agy_footer.STATE_NAME, {})
+        if footer.get("status") == "installed":
+            for record in footer.get("profiles", {}).values():
+                if record.get("active", True) and Path(record["profile"]).resolve() == directory.resolve():
+                    return True
     filename = "config.toml" if kind == "codex" else "settings.json"
     notify_state = plan.json(plan.state / "notifications-install.json", {})
     if notify_state.get("status") not in ("installed", "installing"):
@@ -138,6 +152,35 @@ def _has_legacy_ownership(directory, kind, plan):
     recorded = notify_state.get("profiles", {})
     entry = recorded.get(str((directory / filename).resolve()))
     return bool(isinstance(entry, dict) and entry.get("fields"))
+
+
+def _legacy_footer_profiles(plan):
+    """The footer ledger also covers custom profiles outside legacy glob locations."""
+    footer = plan.json(plan.state / agy_footer.STATE_NAME, {})
+    if footer.get("status") != "installed":
+        return []
+    return [Path(record["profile"]) for record in footer.get("profiles", {}).values()
+            if record.get("active", True)]
+
+
+def _component_profile_records(manifest):
+    records = copy.deepcopy(manifest.get("component_profiles"))
+    if records is None:
+        # Older manifests only retained the family union. Conservatively assign it
+        # to each active component so a partial uninstall never loses another owner.
+        records = {
+            component: {kind: list(manifest.get("profiles", {}).get(kind, [])) for kind in kinds}
+            for component, kinds in COMPONENT_FAMILIES.items() if component in manifest["components"]
+        }
+    if not isinstance(records, dict):
+        raise ValueError("Invalid component profile ownership record")
+    for families in records.values():
+        if not isinstance(families, dict) or set(families) - {"agy", "codex"}:
+            raise ValueError("Invalid component profile ownership record")
+        for directories in families.values():
+            if not isinstance(directories, list) or any(not isinstance(value, str) for value in directories):
+                raise ValueError("Invalid component profile ownership record")
+    return records
 
 
 def load_profiles(path, home, plan=None):
@@ -168,10 +211,18 @@ def load_profiles(path, home, plan=None):
     return result
 
 
-def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profiles=None,
+def build_plan(home, *, state=None, catalog=None, components=None, profiles=None,
                preferences=None, uninstall=False):
     """Build a read-only installation or uninstallation plan for selected components."""
     plan = Plan(home, state=state, preferences=preferences)
+    selected = list(dict.fromkeys(default_components() if components is None else components))
+    if any(component not in COMPONENTS for component in selected):
+        raise ValueError("Unknown installation component")
+    if components is None and tmux_preset.should_manage(plan, home):
+        selected.append("tmux")
+    components = tuple(selected)
+    # Runtime policy follows this operation, not every historically installed component.
+    plan.components = components
     explicit_profiles = profiles is not None
     explicit_catalog = catalog is not None
     path = plan.state / "installation.json"
@@ -187,6 +238,7 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
         "files": {},
         "preferences": {},
     }
+    component_profiles = _component_profile_records(manifest)
     if explicit_profiles:
         profiles = {
             kind: _unique_paths(profiles.get(kind, ())) for kind in ("codex", "agy")
@@ -200,6 +252,7 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
         else:
             profiles = discover_profiles(home)
         discovered = discover_profiles(home)
+        discovered["agy"] = _unique_paths([*discovered["agy"], *_legacy_footer_profiles(plan)])
         if uninstall:
             # Include recorded and legacy-glob profiles so removed or pre-manifest
             # installations are cleaned up; unmanaged profiles have no ownership marker.
@@ -207,6 +260,7 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
                 profiles[kind] = _unique_paths([
                     *profiles[kind],
                     *previous.get("profiles", {}).get(kind, []),
+                    *(directory for families in component_profiles.values() for directory in families.get(kind, [])),
                     *discovered[kind],
                 ])
         else:
@@ -223,14 +277,21 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
                     ):
                         profiles[kind].append(directory)
                         known.add(directory.resolve())
-                    elif kind in components or "notifications" in components:
+                    elif any(kind in COMPONENT_FAMILIES.get(component, ()) for component in components):
                         plan.notes.append(f"Skipped uncataloged profile: {directory / filename}")
+    # Preset replacement/removal must precede notification source-block handling.
+    if "tmux" in components:
+        tmux_preset.plan_configuration(plan, home, uninstall=uninstall)
     if "notifications" in components:
         notification_setup.plan_configuration(plan, home, uninstall=uninstall, profiles=profiles)
     if "agy" in components:
         agy_title.plan_profiles(plan, home, uninstall=uninstall, profiles=profiles["agy"])
     if "codex" in components:
         codex_title.plan_profiles(plan, home, uninstall=uninstall, profiles=profiles["codex"])
+    if "agy-footer" in components:
+        agy_footer.plan_configuration(plan, home, uninstall=uninstall, profiles=profiles["agy"])
+    if "codex-display" in components:
+        codex_display.plan_configuration(plan, home, uninstall=uninstall, profiles=profiles["codex"])
     if "iterm" in components:
         target = home / "Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm2_tmux_tree.py"
         source = ROOT / "tmux_tree_autolaunch.py"
@@ -266,39 +327,38 @@ def build_plan(home, *, state=None, catalog=None, components=COMPONENTS, profile
                         before = current
                     manifest["preferences"][key] = {"before": before, "installed": desired}
                     plan.set_preference(key, desired)
-    if uninstall:
-        if explicit_profiles:
-            for kind in ("codex", "agy"):
-                if not profiles[kind]:
-                    continue
-                removed = {str(p) for p in profiles[kind]} | {
-                    str(p.resolve()) for p in profiles[kind]
-                }
-                manifest["profiles"][kind] = [
-                    p
-                    for p in manifest["profiles"].get(kind, [])
-                    if p not in removed and str(Path(p).resolve()) not in removed
-                ]
-            manifest["components"] = [
-                c
-                for c in manifest["components"]
-                if c not in components or bool(manifest["profiles"].get(c))
-            ]
+    active_components = set(manifest["components"])
+    for component in components:
+        families = COMPONENT_FAMILIES.get(component, ())
+        if uninstall:
+            if explicit_profiles and families:
+                record = component_profiles.get(component, {})
+                for kind in families:
+                    removed = {p.resolve() for p in profiles[kind]}
+                    record[kind] = [p for p in record.get(kind, []) if Path(p).resolve() not in removed]
+                if not any(record.values()):
+                    component_profiles.pop(component, None)
+                    active_components.discard(component)
+            else:
+                component_profiles.pop(component, None)
+                active_components.discard(component)
         else:
-            manifest["components"] = [c for c in manifest["components"] if c not in components]
-            for kind in ("codex", "agy"):
-                if (
-                    kind not in manifest["components"]
-                    and "notifications" not in manifest["components"]
-                ):
-                    manifest["profiles"][kind] = []
-    else:
-        manifest["components"] = sorted(set(manifest["components"]) | set(components))
-        for kind in profiles:
-            if kind in components or "notifications" in components:
-                manifest["profiles"][kind] = sorted(
-                    set(manifest["profiles"][kind]) | {str(p) for p in profiles[kind]}
-                )
+            active_components.add(component)
+            if families:
+                record = component_profiles.setdefault(component, {})
+                for kind in families:
+                    record[kind] = sorted(set(record.get(kind, [])) | {str(p) for p in profiles[kind]})
+    manifest["components"] = sorted(active_components)
+    manifest["profiles"] = {
+        kind: sorted({directory for component, families in component_profiles.items()
+                      if component in active_components for directory in families.get(kind, [])})
+        for kind in ("codex", "agy")
+    }
+    # Avoid turning a legacy no-op uninstall into a metadata-only runtime reload.
+    if component_profiles or not uninstall or "component_profiles" in previous or plan.changes:
+        manifest["component_profiles"] = component_profiles
+    if "tmux" in components:
+        tmux_preset.finalize_plan(plan, home, uninstall=uninstall)
     manifest["status"] = "installed" if manifest["components"] else "uninstalled"
     if previous or not uninstall or plan.changes:
         plan.write_json(path, manifest)
@@ -330,6 +390,37 @@ def runtime_callbacks(home, enabled):
     return activate, rollback
 
 
+def reload_runtime(home, state):
+    """Reload notifications first, then the complete installed preset/user config."""
+    notification_setup.activate(home)
+    path = state / tmux_preset.STATE_NAME
+    record = json.loads(path.read_text()) if path.is_file() else {}
+    config = home / ".tmux.conf"
+    if record.get("status") != "installed" or not config.is_file():
+        return
+    tmux = shutil.which("tmux")
+    if tmux and subprocess.run([tmux, "list-sessions"], capture_output=True).returncode == 0:
+        # Sourcing the full file last preserves custom settings below the preset block.
+        subprocess.run([tmux, "source-file", str(config)], check=True)
+
+
+def restore_legacy_with_runtime(backup, *, home, state, activate=None, rollback=None):
+    """Use the adapter's inverse checkpoint if runtime reload fails after restoration."""
+    inverse = legacy_backup.restore_legacy(backup, home=home, state=state)
+    if inverse is not None and activate:
+        try:
+            activate()
+        except BaseException:
+            try:
+                legacy_backup.restore_legacy(inverse, home=home, state=state)
+                if rollback:
+                    rollback()
+            except Exception:
+                raise RuntimeError(f"Legacy restore rollback needs attention; inverse checkpoint: {inverse}") from None
+            raise
+    return inverse
+
+
 def describe(plan):
     """Print planned file actions, preference updates, and notes without private values."""
     for change in plan.changes:
@@ -356,7 +447,7 @@ def main(argv=None):
         type=Path,
         action="append",
         default=argparse.SUPPRESS,
-        help="Explicit directory for a single agy/codex component",
+        help="Explicit directory for a single title/footer component",
     )
     common.add_argument("--skip-runtime", action="store_true", default=argparse.SUPPRESS)
     parser = argparse.ArgumentParser(description=__doc__, parents=[common])
@@ -373,24 +464,25 @@ def main(argv=None):
     try:
         home = getattr(args, "home", Path.home()).expanduser().resolve()
         state = getattr(args, "state_dir", state_directory(home)).expanduser().resolve()
+        legacy = False
         if args.command == "restore":
             backup = args.backup.expanduser().resolve()
             receipt = json.loads((backup / "manifest.json").read_text())
-            if "home" not in receipt:
-                raise ValueError(
-                    "This is a legacy agent-dev backup; "
-                    "use agent_dev.py restore for that checkpoint"
-                )
-            recorded_home = Path(receipt["home"]).resolve()
-            if hasattr(args, "home") and recorded_home != home:
-                raise ValueError("Checkpoint belongs to a different home")
-            home = recorded_home
-            recorded_state = Path(receipt.get("state", str(state_directory(home))))
-            state = getattr(args, "state_dir", recorded_state).expanduser().resolve()
+            legacy = legacy_backup.is_legacy_backup(backup)
+            if not legacy:
+                if "home" not in receipt:
+                    raise ValueError("Unsupported checkpoint format")
+                recorded_home = Path(receipt["home"]).resolve()
+                if hasattr(args, "home") and recorded_home != home:
+                    raise ValueError("Checkpoint belongs to a different home")
+                home = recorded_home
+                recorded_state = Path(receipt.get("state", str(state_directory(home))))
+                state = getattr(args, "state_dir", recorded_state).expanduser().resolve()
         if state == ROOT or ROOT in state.parents:
             raise ValueError("Installation state and backups must be outside the repository")
         live = home == Path.home().resolve() and not getattr(args, "skip_runtime", False)
-        components = tuple(getattr(args, "component", default_components()))
+        explicit_components = tuple(dict.fromkeys(args.component)) if hasattr(args, "component") else None
+        components = explicit_components or default_components()
         catalog = args.profiles.expanduser().resolve() if hasattr(args, "profiles") else None
         if args.command == "profiles":
             catalog_path = catalog or (ROOT / "profiles.json")
@@ -417,7 +509,7 @@ def main(argv=None):
                 print("Runtime activation skipped for this home or --skip-runtime.")
                 return 0
             if args.command == "reload":
-                notification_setup.activate(home)
+                reload_runtime(home, state)
             else:
                 subprocess.run([str(ROOT / "restart.sh")], check=True)
             return 0
@@ -425,6 +517,15 @@ def main(argv=None):
         preferences = MacPreferences() if use_mac_prefs else None
         if args.command == "restore":
             activate, rollback = runtime_callbacks(home, live)
+            if legacy:
+                inverse = restore_legacy_with_runtime(backup, home=home, state=state,
+                                                      activate=activate, rollback=rollback)
+                print(f"Restored legacy checkpoint: {backup}")
+                if inverse:
+                    print(f"Reverse checkpoint: {inverse}")
+                else:
+                    print("Legacy targets already match; no files changed.")
+                return 0
             restored = restore_backup(
                 backup,
                 state=state,
@@ -438,15 +539,15 @@ def main(argv=None):
             return 0
         profiles = None
         if hasattr(args, "profile"):
-            if len(components) != 1 or components[0] not in ("agy", "codex"):
-                raise ValueError("--profile requires a single --component agy or codex")
+            if len(components) != 1 or components[0] not in PROFILE_COMPONENTS:
+                raise ValueError("--profile requires a single title/footer --component")
             profiles = {"agy": [], "codex": []}
-            profiles[components[0]] = [p.expanduser().resolve() for p in args.profile]
+            profiles[PROFILE_COMPONENTS[components[0]]] = [p.expanduser().resolve() for p in args.profile]
         plan = build_plan(
             home,
             state=state,
             catalog=catalog,
-            components=components,
+            components=explicit_components,
             profiles=profiles,
             preferences=preferences,
             uninstall=args.command == "uninstall",
@@ -464,7 +565,7 @@ def main(argv=None):
         if args.dry_run:
             print(f"Dry run: {count} changes; no files or runtime settings written.")
             return 0
-        activate, rollback = runtime_callbacks(home, live and "notifications" in components)
+        activate, rollback = runtime_callbacks(home, live and "notifications" in plan.components)
         backup = apply(plan, operation=args.command, activate=activate, rollback_runtime=rollback)
         if backup:
             print(f"{args.command.capitalize()} completed. Backup: {backup}")

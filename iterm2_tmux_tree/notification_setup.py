@@ -16,11 +16,10 @@ import sys
 import time
 
 if __package__:
-    from . import codex_title, manage
+    from . import codex_title
     from .installation import Plan, apply, file_value
 else:
     import codex_title
-    import manage
     from installation import Plan, apply, file_value
 
 
@@ -359,6 +358,9 @@ def main():
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--skip-runtime", action="store_true", help="Do not reload tmux or launchd")
     args = parser.parse_args()
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from iterm2_tmux_tree import manage
     command = "check" if args.check else "uninstall" if args.uninstall else "install"
     options = ["--home", str(args.home), "--component", "notifications"]
     if args.skip_runtime:

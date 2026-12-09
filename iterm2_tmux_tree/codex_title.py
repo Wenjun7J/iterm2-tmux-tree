@@ -15,12 +15,6 @@ try:
 except ImportError:
     tomllib = None
 
-if __package__:
-    from . import manage
-else:
-    import manage
-
-
 TITLE_ITEMS = ["spinner", "app-name", "status", "thread", "project"]
 BACKUP_NAME = ".iterm2-tmux-tree-title.json"
 
@@ -192,6 +186,9 @@ def main() -> None:
         "--profile", type=Path, action="append", help="Explicit CODEX_HOME directory"
     )
     args = parser.parse_args()
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from iterm2_tmux_tree import manage
     command = "check" if args.check else "uninstall" if args.uninstall else "install"
     options = ["--home", str(args.home), "--component", "codex"]
     for profile in args.profile or []:
