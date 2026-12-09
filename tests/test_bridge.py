@@ -6,7 +6,7 @@ import asyncio
 import time
 import unittest
 from typing import Any, Dict, List, Optional
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from iterm2_tmux_tree.bridge import (
     TMUX_STALE_SNAPSHOT_GRACE_SECONDS,
@@ -70,13 +70,21 @@ class FakeWindow:
         self.tabs = tabs
         self.current_tab = current_tab or (tabs[0] if tabs else None)
         self.created_tabs: List[FakeTab] = []
+        self.create_tab_calls: List[Dict[str, Any]] = []
         self.set_tabs_calls: List[List[str]] = []
 
-    async def async_create_tab(self) -> FakeTab:
+    async def async_create_tab(self, **kwargs: Any) -> FakeTab:
         sess = FakeSession("new-shell-sess", {})
         tab = FakeTab("new-tab", None, None, [sess], sess)
         self.tabs.append(tab)
         self.created_tabs.append(tab)
+        self.create_tab_calls.append(kwargs)
+
+        async def close(force: bool = False) -> None:
+            if tab in self.tabs:
+                self.tabs.remove(tab)
+
+        tab.async_close = AsyncMock(side_effect=close)
         return tab
 
     async def async_set_tabs(self, tabs: List[FakeTab]) -> None:
@@ -686,7 +694,7 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(by_conn["local"].windows[0].iterm_visible)
         self.assertFalse(by_conn["ssh-remote"].windows[0].iterm_visible)
 
-    async def test_direct_switch_reveals_target_before_hiding_previous_and_never_touches_other_conn(
+    async def test_hidden_target_reloads_in_host_without_using_visibility_api(
         self,
     ) -> None:
         s1 = FakeSession("iterm-1", {"tmuxWindowPane": 1, "bellCount": 0})
@@ -703,21 +711,33 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         app = FakeApp([host_win, ssh_win])
         conn = FakeTmuxConnection("local", attached_session="$0", panes_output=_sample_panes_output())
 
-        def _on_vis(win_id: str, visible: bool) -> None:
-            if win_id == "@2" and visible and t2 not in host_win.tabs:
-                host_win.tabs.append(t2)
-            elif win_id == "@1" and not visible and t1 in host_win.tabs:
+        def _on_command(command: str) -> None:
+            if command.startswith("switch-client"):
+                self.assertTrue(command.endswith("-t $0:@2"))
+                self.assertIn(
+                    f"set-option -t $0 @affinities {encode_iterm_affinities(['@1', '@2'], host_win.window_id)}",
+                    conn.commands,
+                )
+                self.assertIn(
+                    f"set-option -t $0 @hidden {encode_iterm_hidden(['@1'])}", conn.commands
+                )
+                self.assertEqual(host_win.tabs, [t1, host_win.created_tabs[0]])
                 host_win.tabs.remove(t1)
+                host_win.tabs.append(t2)
+                host_win.current_tab = t2
 
-        conn.on_visibility = _on_vis
+        conn.on_command = _on_command
         bridge = TmuxTreeBridge(object(), iterm2_module=FakeIterm2Module(app, [conn]))
 
         res = await bridge.activate_target(
             connection_id="local", session_id="$0", window_id="@2", pane_id="%2"
         )
         self.assertTrue(res["ok"])
-        # Must reveal @2 FIRST, then hide @1 (and never touch ssh-remote @9).
-        self.assertEqual(conn.visibility_calls, [("@2", True), ("@1", False)])
+        self.assertEqual(conn.visibility_calls, [])
+        self.assertFalse(any(c.startswith("set-option -u ") for c in conn.commands))
+        self.assertFalse(host_win.create_tab_calls[0]["select"])
+        host_win.created_tabs[0].async_close.assert_awaited_once_with(force=True)
+        self.assertEqual(len(s2.activated_calls), 1)
         self.assertEqual([t.tab_id for t in host_win.tabs], ["tab-2"])
         self.assertEqual([t.tab_id for t in ssh_win.tabs], ["tab-ssh-9"])
 
@@ -726,6 +746,72 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         hidden = await bridge._hide_other_visible_windows(conn, "local", keep_window_id="@99")
         self.assertEqual(hidden, 0)
         self.assertEqual(conn.visibility_calls, [])
+
+    async def test_switch_uses_verified_local_client_when_control_commands_stall(self) -> None:
+        old_pane = FakeSession("old", {"tmuxWindowPane": 1})
+        old_tab = FakeTab("old", "local", "@1", [old_pane])
+        new_pane = FakeSession("new", {"tmuxWindowPane": 3})
+        new_tab = FakeTab("new", "local", "@3", [new_pane])
+        host = FakeWindow([old_tab])
+        conn = FakeTmuxConnection("local", attached_session="$0", panes_output="")
+        conn.owning_session = FakeSession("gateway", {"tty": "/dev/ttys001"})
+        cc_command = AsyncMock(side_effect=asyncio.TimeoutError)
+        conn.async_send_command = cc_command
+        local_calls = []
+
+        async def run_local(args: List[str]) -> str:
+            local_calls.append(args)
+            if args[0] == "list-clients":
+                return "\n".join((
+                    SEP.join(("/dev/ttys001", "0", "/dev/ttys001", "$7", "")),
+                    SEP.join(("/dev/ttys001", "1", "/dev/ttys001", "$0", "")),
+                ))
+            if args[0] == "list-windows":
+                return "@3\n@4\n"
+            if "switch-client" in args:
+                host.tabs.remove(old_tab)
+                host.tabs.append(new_tab)
+                host.current_tab = new_tab
+            return ""
+
+        bridge = TmuxTreeBridge(
+            object(), iterm2_module=FakeIterm2Module(FakeApp([host]), [conn]),
+            local_run_fn=run_local,
+        )
+        result = await bridge.activate_target(
+            connection_id="local", session_id="$1", window_id="@3", pane_id="%3"
+        )
+        self.assertTrue(result["ok"])
+        switch, = (args for args in local_calls if "switch-client" in args)
+        self.assertIn("@affinities", switch)
+        self.assertIn("@hidden", switch)
+        self.assertEqual(switch[-5:], ["switch-client", "-c", "/dev/ttys001", "-t", "$1:@3"])
+        self.assertIn(["select-window", "-t", "$1:@3"], local_calls)
+        cc_command.assert_not_awaited()
+        self.assertEqual(host.tabs, [new_tab])
+
+    async def test_timed_out_activation_releases_queue_for_retry(self) -> None:
+        pane = FakeSession("pane", {"tmuxWindowPane": 1})
+        tab = FakeTab("tab", "remote", "@1", [pane])
+        conn = FakeTmuxConnection("remote", attached_session="$0", panes_output="")
+        bridge = TmuxTreeBridge(
+            object(), iterm2_module=FakeIterm2Module(FakeApp([FakeWindow([tab])]), [conn])
+        )
+        send = conn.async_send_command
+
+        async def stall(command: str) -> str:
+            await asyncio.Event().wait()
+            return await send(command)
+
+        conn.async_send_command = stall
+        with patch("iterm2_tmux_tree.bridge.ACTIVATION_TIMEOUT_SECONDS", 0.04):
+            result = await bridge.activate_target(connection_id="remote", window_id="@1")
+        self.assertFalse(result["ok"])
+        self.assertIn("did not respond in time", result["error"])
+        self.assertFalse(pane.activated_calls)
+        conn.async_send_command = send
+        retry = await bridge.activate_target(connection_id="remote", window_id="@1")
+        self.assertTrue(retry["ok"])
 
     async def test_create_window_in_current_session_targets_focused_connection_and_hides_previous(
         self,

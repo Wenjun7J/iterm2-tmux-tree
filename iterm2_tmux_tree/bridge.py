@@ -34,6 +34,8 @@ logger = logging.getLogger("iterm2_tmux_tree.bridge")
 AUTO_ACK_COOLDOWN_SECONDS = 2.0
 TMUX_QUERY_TIMEOUT_SECONDS = 3.5
 TMUX_ACTION_CMD_TIMEOUT_SECONDS = 5.0
+# Leave time for cleanup and the HTTP response before the WebView's 8-second deadline.
+ACTIVATION_TIMEOUT_SECONDS = 6.0
 # How long a failed tmux -CC poll may keep showing the last good tree before reporting the error.
 TMUX_STALE_SNAPSHOT_GRACE_SECONDS = 10.0
 
@@ -311,6 +313,31 @@ class TmuxTreeBridge:
         sess_id = normalize_session_id(raw_sess)
         self._conn_meta_cache[conn_id] = (server_key, sess_id or "", client_name)
         return (server_key, sess_id, client_name)
+
+    async def _find_local_client(self, tmux_conn: Any) -> Optional[Tuple[str, str, str]]:
+        """Match the native gateway's tty to a control client on the local tmux server."""
+        gateway = getattr(tmux_conn, "owning_session", None)
+        if gateway is None:
+            return None
+        try:
+            tty = await asyncio.wait_for(gateway.async_get_variable("tty"), timeout=0.5)
+        except Exception:
+            return None
+        if not isinstance(tty, str) or not tty.startswith("/dev/"):
+            return None
+        fields = SEP.join((
+            "#{client_tty}", "#{client_control_mode}", "#{client_name}",
+            "#{session_id}", "#{" + SERVER_ID_OPTION + "}",
+        ))
+        raw = await self._local_run_fn(["list-clients", "-F", fields])
+        for line in (raw or "").splitlines():
+            parts = line.split(SEP)
+            if len(parts) != 5 or parts[0] != tty or parts[1] != "1" or not parts[2]:
+                continue
+            session_id = normalize_session_id(parts[3])
+            if session_id:
+                return parts[4], session_id, parts[2]
+        return None
 
     async def _ensure_conn_server_id(
         self,
@@ -681,7 +708,9 @@ class TmuxTreeBridge:
         *,
         only_window_id: Optional[str] = None,
         tmux_conn: Optional[Any] = None,
-    ) -> None:
+        reset_window_settings: bool = True,
+        local_switch: Optional[List[str]] = None,
+    ) -> bool:
         """Pin session windows to `host_window_id` and hide unclicked sibling windows.
 
         iTerm2's `TmuxController` persists per-session `@affinities`, `@origins`,
@@ -692,12 +721,14 @@ class TmuxTreeBridge:
         flood the window with every other window in the session.
         """
         if not session_id:
-            return
+            return False
 
         raw_wins = await self._run_tmux_cmd(
             ["list-windows", "-t", session_id, "-F", "#{window_id}"],
             tmux_conn=tmux_conn,
         )
+        if raw_wins is None:
+            return False
         win_ids: List[str] = []
         if raw_wins:
             for line in raw_wins.splitlines():
@@ -707,31 +738,38 @@ class TmuxTreeBridge:
         if only_window_id and only_window_id not in win_ids:
             win_ids.append(only_window_id)
 
-        # Always clear stale separate-window coordinates and buried bindings.
-        for opt in ("@origins", "@buried_indexes", "@per_window_settings"):
-            await self._run_tmux_cmd(["set-option", "-u", "-t", session_id, opt], tmux_conn=tmux_conn)
+        if reset_window_settings:
+            for opt in ("@origins", "@buried_indexes", "@per_window_settings"):
+                await self._run_tmux_cmd(
+                    ["set-option", "-u", "-t", session_id, opt], tmux_conn=tmux_conn
+                )
 
+        placement_commands = []
         if host_window_id and win_ids:
             encoded_aff = encode_iterm_affinities(win_ids, host_window_id)
-            await self._run_tmux_cmd(
-                ["set-option", "-t", session_id, "@affinities", encoded_aff],
-                tmux_conn=tmux_conn,
-            )
+            placement_commands.append(["set-option", "-t", session_id, "@affinities", encoded_aff])
 
         hidden_ids: List[str] = []
         if only_window_id and win_ids:
             hidden_ids = [w for w in win_ids if w != only_window_id]
             if hidden_ids:
                 encoded_hidden = encode_iterm_hidden(hidden_ids)
-                await self._run_tmux_cmd(
-                    ["set-option", "-t", session_id, "@hidden", encoded_hidden],
-                    tmux_conn=tmux_conn,
-                )
+                placement_commands.append(["set-option", "-t", session_id, "@hidden", encoded_hidden])
             else:
-                await self._run_tmux_cmd(
-                    ["set-option", "-u", "-t", session_id, "@hidden"],
-                    tmux_conn=tmux_conn,
-                )
+                placement_commands.append(["set-option", "-qu", "-t", session_id, "@hidden"])
+
+        if local_switch:
+            # Queue placement and switch together so iTerm2 cannot save its
+            # previous window layout between these tmux commands.
+            batch: List[str] = []
+            for command in placement_commands:
+                batch.extend([*command, ";"])
+            if await self._local_run_fn([*batch, *local_switch]) is None:
+                return False
+        else:
+            for command in placement_commands:
+                if await self._run_tmux_cmd(command, tmux_conn=tmux_conn) is None:
+                    return False
 
         logger.info(
             "Prepared tmux session %s for host_window=%s (target_window=%s, all=%s, hidden=%s)",
@@ -741,6 +779,7 @@ class TmuxTreeBridge:
             win_ids,
             hidden_ids,
         )
+        return True
 
     async def _consolidate_tabs_into_host_window(
         self,
@@ -925,21 +964,27 @@ class TmuxTreeBridge:
         """Serialize activations and skip stale clicks superseded while waiting."""
         self._activate_seq += 1
         req_seq = self._activate_seq
-        async with self._activate_lock:
-            if req_seq != self._activate_seq:
-                logger.info(
-                    "Skipping superseded activate_target(session=%s, window=%s, pane=%s)",
-                    session_id,
-                    window_id,
-                    pane_id,
+
+        async def activate_if_current() -> Dict[str, Any]:
+            async with self._activate_lock:
+                if req_seq != self._activate_seq:
+                    return {"ok": True, "mode": "superseded"}
+                return await self._activate_target_unlocked(
+                    connection_id=connection_id, session_id=session_id,
+                    window_id=window_id, pane_id=pane_id,
                 )
-                return {"ok": True, "mode": "superseded"}
-            return await self._activate_target_unlocked(
-                connection_id=connection_id,
-                session_id=session_id,
-                window_id=window_id,
-                pane_id=pane_id,
+
+        try:
+            return await asyncio.wait_for(activate_if_current(), timeout=ACTIVATION_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Window activation timed out (conn=%s, session=%s, window=%s, pane=%s)",
+                connection_id,
+                session_id,
+                window_id,
+                pane_id,
             )
+            return {"ok": False, "error": "iTerm2/tmux did not respond in time. Please try again."}
 
     async def _activate_target_unlocked(
         self,
@@ -1002,109 +1047,60 @@ class TmuxTreeBridge:
             return {"ok": False, "error": "Tmux connections changed; tree refreshed."}
 
         # Prefer a connection already attached to `norm_sess`, otherwise the requested conn.
-        target_conn: Optional[Any] = None
-        attached_sess_for_conn: Optional[str] = None
-        client_name_for_conn: str = ""
-
-        for conn in tmux_conns:
-            if getattr(conn, "connection_id", None) != connection_id:
-                continue
-            _srv, attached_sess, client_name = await self._query_connection_identity(conn)
-            target_conn = conn
-            attached_sess_for_conn = attached_sess
-            client_name_for_conn = client_name
-            break
-
+        target_conn = next(
+            (conn for conn in tmux_conns if conn.connection_id == connection_id), None
+        )
         if target_conn is None:
             return {"ok": False, "error": "Target tmux connection is no longer available."}
 
-        if expected_server_id is not None:
-            current = await self._ensure_conn_server_id(
-                target_conn, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
+        local_client = await self._find_local_client(target_conn)
+        local_server_id = None
+        if local_client is not None:
+            local_server_id, attached_sess_for_conn, client_name_for_conn = local_client
+        else:
+            _, attached_sess_for_conn, client_name_for_conn = await self._query_connection_identity(
+                target_conn
             )
+        if expected_server_id is not None:
+            current = local_server_id
+            if local_client is None:
+                current = await self._ensure_conn_server_id(target_conn)
             if current != expected_server_id:
                 return {"ok": False, "error": "Tmux server changed before activation."}
 
         conn_id = getattr(target_conn, "connection_id", None)
+        command_conn = None if local_client is not None else target_conn
         if norm_sess and norm_win is None:
-            norm_win = await self._resolve_session_active_window(norm_sess, tmux_conn=target_conn)
+            norm_win = await self._resolve_session_active_window(norm_sess, tmux_conn=command_conn)
 
-        # Mode 2: Different session on the same tmux server -> pin to host window & switch-client.
-        if norm_sess and attached_sess_for_conn and norm_sess != attached_sess_for_conn:
-            await self._prepare_session_for_host_window(
-                norm_sess,
-                host_window_id,
-                only_window_id=norm_win,
-                tmux_conn=target_conn,
-            )
-            switch_cmd = (
-                f"switch-client -c {quote_tmux_arg(client_name_for_conn)} -t {norm_sess}"
-                if client_name_for_conn
-                else f"switch-client -t {norm_sess}"
-            )
-            logger.info("Sending %s on conn=%s", switch_cmd, conn_id)
-            await self._send_conn_cmd(
-                target_conn, switch_cmd, timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
-            )
+        different_session = bool(
+            norm_sess and attached_sess_for_conn and norm_sess != attached_sess_for_conn
+        )
+        tab = None
+        session = None
+        if not different_session:
+            state = await self._scan_iterm_state(initial_app)
             if norm_win:
-                try:
-                    await self._send_conn_cmd(
-                        target_conn,
-                        f"select-window -t {norm_sess}:{norm_win}",
-                        timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
-                    )
-                except Exception:
-                    pass
+                tab = state.visible_tabs.get((conn_id, norm_win)) or state.visible_tabs.get(
+                    (None, norm_win)
+                )
             if norm_pane:
-                try:
-                    await self._send_conn_cmd(
-                        target_conn,
-                        f"select-pane -t {norm_pane}",
-                        timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
-                    )
-                except Exception:
-                    pass
+                session = state.pane_sessions.get((conn_id, norm_pane)) or state.pane_sessions.get(
+                    (None, norm_pane)
+                )
 
-            tab, session = await self._wait_for_target(
-                conn_id,
+        switch_session_id = norm_sess or attached_sess_for_conn
+        if switch_session_id and (different_session or (norm_win and tab is None and host_window_id)):
+            return await self._switch_client_in_host(
+                target_conn,
+                client_name_for_conn,
+                switch_session_id,
+                host_window,
                 norm_win,
                 norm_pane,
-                timeout=2.0,
-                interval=0.06,
-                reveal_conn=target_conn,
+                reset_window_settings=different_session,
+                use_local=local_client is not None,
             )
-            moved = await self._consolidate_tabs_into_host_window(
-                host_window_id, conn_id, target_window_id=norm_win
-            )
-            if moved == 0:
-                await asyncio.sleep(0.15)
-                moved = await self._consolidate_tabs_into_host_window(
-                    host_window_id, conn_id, target_window_id=norm_win
-                )
-            if moved > 0:
-                tab, session = await self._wait_for_target(
-                    conn_id, norm_win, norm_pane, timeout=0.5, interval=0.05
-                )
-            await self._focus_and_ack(target_conn, conn_id, tab, session, norm_win, norm_pane)
-            await self._hide_other_visible_windows(target_conn, conn_id, keep_window_id=norm_win)
-            return {"ok": True, "mode": "switch-client"}
-
-        # Mode 1: Already attached to the target session.
-        state = await self._scan_iterm_state(initial_app)
-
-        tab = (
-            (state.visible_tabs.get((conn_id, norm_win)) or state.visible_tabs.get((None, norm_win)))
-            if norm_win
-            else None
-        )
-        session = (
-            (
-                state.pane_sessions.get((conn_id, norm_pane))
-                or state.pane_sessions.get((None, norm_pane))
-            )
-            if norm_pane
-            else None
-        )
 
         # Reveal hidden tmux window if not currently visible as an iTerm2 tab.
         if norm_win and tab is None:
@@ -1124,18 +1120,98 @@ class TmuxTreeBridge:
                     conn_id, norm_win, norm_pane, timeout=0.5, interval=0.05
                 )
 
-        await self._focus_and_ack(target_conn, conn_id, tab, session, norm_win, norm_pane)
+        await self._focus_and_ack(
+            command_conn, conn_id, tab, session, norm_win, norm_pane,
+            local_session=attached_sess_for_conn if local_client is not None else None,
+        )
         await self._hide_other_visible_windows(target_conn, conn_id, keep_window_id=norm_win)
         return {"ok": True, "mode": "direct"}
 
-    async def _focus_and_ack(
+    async def _switch_client_in_host(
         self,
         tmux_conn: Any,
+        client_name: str,
+        session_id: str,
+        host_window: Optional[Any],
+        window_id: Optional[str],
+        pane_id: Optional[str],
+        *,
+        reset_window_settings: bool,
+        use_local: bool = False,
+    ) -> Dict[str, Any]:
+        conn_id = getattr(tmux_conn, "connection_id", None)
+        host_id = getattr(host_window, "window_id", None)
+        anchor = None
+        command_conn = None if use_local else tmux_conn
+        try:
+            # iTerm2 closes this client's tabs on %session-changed, even when
+            # switching back to the same session. Keep the host itself alive.
+            if host_window is not None and all(
+                getattr(tab, "tmux_connection_id", None) == conn_id
+                for tab in host_window.tabs
+            ):
+                anchor = await host_window.async_create_tab(command="/bin/sleep 30", select=False)
+                if anchor is None:
+                    raise RuntimeError("Could not keep the iTerm2 window open during the switch.")
+
+            target = f"{session_id}:{window_id}" if window_id else session_id
+            switch_args = ["switch-client"]
+            if client_name:
+                switch_args.extend(["-c", client_name])
+            switch_args.extend(["-t", target])
+            logger.info("Switching tmux client to %s on conn=%s (local=%s)", target, conn_id, use_local)
+            # Reopen through the initial attachment path so iTerm2 reloads
+            # @affinities before displaying the target tab.
+            prepared = await self._prepare_session_for_host_window(
+                session_id,
+                host_id,
+                only_window_id=window_id,
+                tmux_conn=command_conn,
+                reset_window_settings=reset_window_settings,
+                local_switch=switch_args if use_local else None,
+            )
+            if not prepared:
+                raise RuntimeError("Could not prepare the tmux session for the iTerm2 window.")
+            if not use_local and await self._run_tmux_cmd(switch_args, tmux_conn=tmux_conn) is None:
+                raise RuntimeError("Could not switch the tmux client.")
+            tab, session = await self._wait_for_target(
+                conn_id,
+                window_id,
+                pane_id,
+                timeout=2.0,
+                interval=0.06,
+                reveal_conn=tmux_conn if not host_id else None,
+            )
+            moved = await self._consolidate_tabs_into_host_window(
+                host_id, conn_id, target_window_id=window_id
+            )
+            if moved > 0:
+                tab, session = await self._wait_for_target(
+                    conn_id, window_id, pane_id, timeout=0.5, interval=0.05
+                )
+            await self._focus_and_ack(
+                command_conn, conn_id, tab, session, window_id, pane_id,
+                local_session=session_id if use_local else None,
+            )
+            await self._hide_other_visible_windows(tmux_conn, conn_id, keep_window_id=window_id)
+            return {"ok": True, "mode": "switch-client"}
+        finally:
+            if anchor is not None:
+                try:
+                    await asyncio.wait_for(anchor.async_close(force=True), timeout=0.5)
+                except Exception as exc:
+                    logger.warning("Could not close the temporary iTerm2 tab: %s", exc)
+
+    async def _focus_and_ack(
+        self,
+        tmux_conn: Optional[Any],
         conn_id: Optional[str],
         tab: Optional[Any],
         session: Optional[Any],
         norm_win: Optional[str],
         norm_pane: Optional[str],
+        *,
+        local_session: Optional[str] = None,
     ) -> None:
         """Activate native iTerm2 tab/pane and clear bell/unread state in tmux."""
         if norm_win and tab is None:
@@ -1166,32 +1242,27 @@ class TmuxTreeBridge:
         else:
             raise RuntimeError("No native target to activate; acknowledgement skipped.")
 
+        async def run(args: List[str]) -> str:
+            result = await self._run_tmux_cmd(args, tmux_conn=tmux_conn)
+            if result is None:
+                raise RuntimeError(f"tmux {args[0]} failed while activating the window.")
+            return result
+
         # Sync tmux active window/pane so `window_bell_flag` and hooks acknowledge cleanly.
         if norm_win:
-            await self._send_conn_cmd(
-                tmux_conn, f"select-window -t {norm_win}", timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
-            )
+            target = f"{local_session}:{norm_win}" if local_session else norm_win
+            await run(["select-window", "-t", target])
         if norm_pane:
-            await self._send_conn_cmd(
-                tmux_conn, f"select-pane -t {norm_pane}", timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS
-            )
+            await run(["select-pane", "-t", norm_pane])
 
         # Selecting an already-current window need not emit a change hook. Use the
         # same idempotent acknowledgement handler explicitly, on the target server.
         if norm_win:
-            groups = await self._send_conn_cmd(
-                tmux_conn,
-                f"show-options -wqv -t {norm_win} @agent_notify_groups",
-                timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
-            )
+            groups = await run(["show-options", "-wqv", "-t", norm_win, "@agent_notify_groups"])
             if groups and groups.strip() not in ("", "[]"):
                 command = ('python3 "$HOME/.config/tmux/agent-notify.py" '
                            f'--socket #{{q:socket_path}} seen {norm_win}')
-                await self._send_conn_cmd(
-                    tmux_conn,
-                    "run-shell " + quote_tmux_arg(command),
-                    timeout=TMUX_ACTION_CMD_TIMEOUT_SECONDS,
-                )
+                await run(["run-shell", command])
 
         if norm_pane is None and session is not None:
             try:
