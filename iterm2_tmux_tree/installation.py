@@ -448,7 +448,7 @@ def apply(
             manifest["status"] = "applied"
             save_json(backup / "manifest.json", manifest)
             _prune_backups(root, preserve={backup, *(preserve_backups or ())})
-        except BaseException:
+        except BaseException as error:
             failures = []
             for key in reversed(prefs_applied):
                 entry = plan.preference_changes[key]
@@ -474,11 +474,12 @@ def apply(
                     failures.append("runtime reload")
             manifest["status"] = "rollback_failed" if failures else "rolled_back"
             manifest["rollback_conflicts"] = failures
+            manifest["failure"] = f"{type(error).__name__}: {error}"
             save_json(backup / "manifest.json", manifest)
             if not failures:
                 _prune_backups(root, preserve={backup, *(preserve_backups or ())})
             if failures:
-                raise RuntimeError(f"Rollback needs attention; checkpoint: {backup}") from None
+                raise RuntimeError(f"Rollback needs attention; checkpoint: {backup}") from error
             raise
         return backup
 

@@ -48,12 +48,15 @@ class TestInstallationParentRoutes(unittest.TestCase):
                 raise OSError("later write failed")
             engine.restore(path, value)
 
-        with self.assertRaisesRegex(RuntimeError, "Rollback needs attention"):
+        with self.assertRaisesRegex(RuntimeError, "Rollback needs attention") as ctx:
             engine.apply(self.plan(), writer=write)
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assertIn("later write failed", str(ctx.exception.__cause__))
         self.assertEqual((self.external / self.first.name).read_text(), "installed first")
         self.assertEqual((self.moved / self.first.name).read_text(), "installed first")
-        receipt = next((self.state / "backups").glob("*/manifest.json"))
-        self.assertEqual(json.loads(receipt.read_text())["status"], "rollback_failed")
+        receipt_data = json.loads(next((self.state / "backups").glob("*/manifest.json")).read_text())
+        self.assertEqual(receipt_data["status"], "rollback_failed")
+        self.assertEqual(receipt_data["failure"], "OSError: later write failed")
 
     def test_each_write_rechecks_parent_after_global_preflight(self):
         plan = engine.Plan(self.home, state=self.state)
@@ -89,8 +92,10 @@ class TestInstallationParentRoutes(unittest.TestCase):
             original_restore(path, value)
 
         with patch.object(engine, "restore", side_effect=write), \
-                self.assertRaisesRegex(RuntimeError, "Rollback needs attention"):
+                self.assertRaisesRegex(RuntimeError, "Rollback needs attention") as ctx:
             engine.restore_backup(backup, state=self.state)
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assertIn("restore write failed", str(ctx.exception.__cause__))
         self.assertEqual((self.external / self.first.name).read_text(), "original first")
         self.assertEqual((self.moved / self.first.name).read_text(), "original first")
         self.assertEqual(json.loads((backup / "manifest.json").read_text())["status"], "applied")
