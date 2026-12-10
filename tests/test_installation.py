@@ -565,6 +565,11 @@ terminal_title = ["project"]
             any(change.path == removed.resolve() for change in plan_without_manifest.changes)
         )
 
+    def test_restore_absent_does_not_create_missing_parent_directories(self):
+        missing_parent = self.home / "nonexistent/nested"
+        engine.restore(missing_parent / "file.txt", {"kind": "absent"})
+        self.assertFalse((self.home / "nonexistent").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,10 +228,10 @@ def _prune_backups(
 
 def restore(path: Path, value: dict) -> None:
     """Replace the path itself, preserving symlinks and arbitrary binary file contents."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     if value["kind"] == "absent":
         path.unlink(missing_ok=True)
         return
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
         if value["kind"] == "link":
