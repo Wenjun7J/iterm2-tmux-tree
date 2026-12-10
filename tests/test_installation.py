@@ -66,6 +66,7 @@ terminal_title = ["project"]
         self.preferences = FakePreferences()
 
     def plan(self, **kwargs):
+        kwargs.setdefault("components", manage.DEFAULT_COMPONENTS)
         kwargs.setdefault("preferences", self.preferences)
         return manage.build_plan(self.home, state=self.state, catalog=self.catalog, **kwargs)
 
@@ -204,7 +205,8 @@ terminal_title = ["project"]
         self.assertEqual(files_under(self.root), before)
 
     def test_restore_rejects_preference_conflicts_and_corrupt_backup(self):
-        backup = engine.apply(self.plan())
+        with patch.object(manage.sys, "platform", "linux"):
+            backup = engine.apply(self.plan())
         self.preferences.write("OpenTmuxWindowsIn", manage.preference_value(7))
         before = files_under(self.home)
         with self.assertRaisesRegex(ValueError, "preference changed"):
