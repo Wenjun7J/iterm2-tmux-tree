@@ -536,6 +536,8 @@ def main(argv=None):
             print(f"Restored checkpoint: {backup}")
             if restored:
                 print(f"Restore checkpoint: {restored}")
+            else:
+                print("Checkpoint targets already match; no files changed.")
             return 0
         profiles = None
         if hasattr(args, "profile"):

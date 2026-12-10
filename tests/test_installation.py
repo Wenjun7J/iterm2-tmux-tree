@@ -66,8 +66,8 @@ terminal_title = ["project"]
         self.preferences = FakePreferences()
 
     def plan(self, **kwargs):
-        return manage.build_plan(self.home, state=self.state, catalog=self.catalog,
-                                 preferences=self.preferences, **kwargs)
+        kwargs.setdefault("preferences", self.preferences)
+        return manage.build_plan(self.home, state=self.state, catalog=self.catalog, **kwargs)
 
     def test_check_and_dry_run_are_read_only_and_do_not_print_values(self):
         before = files_under(self.root)
@@ -107,10 +107,63 @@ terminal_title = ["project"]
         self.assertEqual(self.plan().preference_changes, {})
         self.assertIsNone(engine.apply(self.plan()))
         self.assertEqual(len(list((self.state / "backups").iterdir())), 1)
-        engine.restore_backup(backup, state=self.state, preferences=self.preferences)
+        inverse = engine.restore_backup(backup, state=self.state, preferences=self.preferences)
+        self.assertIsNotNone(inverse)
         self.assertEqual(files_under(self.home), original)
         self.assertEqual(self.preferences.values, old_preferences)
-        self.assertIsNone(engine.restore_backup(backup, state=self.state, preferences=self.preferences))
+        with self.assertRaisesRegex(ValueError, "already been restored"):
+            engine.restore_backup(backup, state=self.state, preferences=self.preferences)
+
+    def test_cli_restore_rejects_consumed_or_rolled_back_checkpoint(self):
+        checkpoint_a = engine.apply(self.plan(preferences=None))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = manage.main(
+                ["restore", str(checkpoint_a), "--state-dir", str(self.state), "--skip-runtime"]
+            )
+        self.assertEqual(rc, 0, stderr.getvalue())
+        receipt_a = json.loads((checkpoint_a / "manifest.json").read_text())
+        checkpoint_b = Path(receipt_a["restored_by"])
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = manage.main(
+                ["restore", str(checkpoint_b), "--state-dir", str(self.state), "--skip-runtime"]
+            )
+        self.assertEqual(rc, 0, stderr.getvalue())
+        self.assertEqual(load_toml(self.codex.read_text())["tui"]["terminal_title"], TITLE_ITEMS)
+
+        # Re-running restore on consumed checkpoint A must fail non-zero, not report success.
+        out_again, err_again = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_again), contextlib.redirect_stderr(err_again):
+            rc = manage.main(
+                ["restore", str(checkpoint_a), "--state-dir", str(self.state), "--skip-runtime"]
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(out_again.getvalue(), "")
+        self.assertIn("already been restored", err_again.getvalue())
+        self.assertIn(str(checkpoint_b), err_again.getvalue())
+        self.assertEqual(load_toml(self.codex.read_text())["tui"]["terminal_title"], TITLE_ITEMS)
+
+        # A rolled-back checkpoint also exits non-zero if passed to restore.
+        rolled_back = self.state / "backups/20200101-000001-rolled-back"
+        rolled_back.mkdir(parents=True)
+        (rolled_back / "manifest.json").write_text(
+            json.dumps({
+                "version": 1,
+                "operation": "install",
+                "status": "rolled_back",
+                "home": str(self.home),
+                "state": str(self.state),
+                "entries": [],
+            })
+        )
+        out_rb, err_rb = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_rb), contextlib.redirect_stderr(err_rb):
+            rc = manage.main(
+                ["restore", str(rolled_back), "--state-dir", str(self.state), "--skip-runtime"]
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(out_rb.getvalue(), "")
+        self.assertIn("already rolled back", err_rb.getvalue())
 
     def test_late_write_failure_rolls_back_every_component(self):
         original = files_under(self.home)

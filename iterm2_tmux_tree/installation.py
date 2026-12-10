@@ -496,9 +496,17 @@ def restore_backup(
     manifest = json.loads(manifest_path.read_text())
     if manifest.get("version") != 1:
         raise ValueError("Unsupported checkpoint version")
-    if manifest.get("status") in ("restored", "rolled_back"):
-        return None
-    if manifest.get("status") not in ("applied", "applying", "rollback_failed"):
+    status = manifest.get("status")
+    if status == "restored":
+        detail = (
+            f" (restored by {manifest['restored_by']})"
+            if manifest.get("restored_by")
+            else ""
+        )
+        raise ValueError(f"Checkpoint has already been restored{detail}")
+    if status == "rolled_back":
+        raise ValueError("Checkpoint was already rolled back")
+    if status not in ("applied", "applying", "rollback_failed"):
         raise ValueError("Checkpoint cannot be restored")
     plan = Plan(Path(manifest["home"]), state=state, preferences=preferences)
     partial = manifest["status"] != "applied"
