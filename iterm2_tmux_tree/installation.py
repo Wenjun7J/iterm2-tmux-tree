@@ -25,8 +25,9 @@ _TOKEN_PATTERN = re.compile(rb"[A-Za-z0-9_./-]+|[ \t\r\n]+|.", re.DOTALL)
 
 def state_directory(home: Path) -> Path:
     """Return the per-home private state directory (honoring XDG_STATE_HOME for live home)."""
-    if home == Path.home():
-        base = Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state")))
+    if home.resolve() == Path.home().resolve():
+        xdg_state = os.environ.get("XDG_STATE_HOME")
+        base = Path(xdg_state) if xdg_state else home / ".local/state"
     else:
         base = home / ".local/state"
     return base / "iterm2-tmux-tree"

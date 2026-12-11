@@ -570,6 +570,28 @@ terminal_title = ["project"]
         engine.restore(missing_parent / "file.txt", {"kind": "absent"})
         self.assertFalse((self.home / "nonexistent").exists())
 
+    def test_state_directory_honors_xdg_state_home_with_symlinked_home(self):
+        symlink_home = self.root / "symlink-home"
+        symlink_home.symlink_to(self.home, target_is_directory=True)
+        xdg_dir = self.root / "custom-xdg-state"
+        resolved_home = symlink_home.resolve()
+        with patch.object(engine.Path, "home", return_value=symlink_home):
+            with patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_dir)}):
+                self.assertEqual(
+                    engine.state_directory(resolved_home),
+                    xdg_dir / "iterm2-tmux-tree",
+                )
+                other_home = self.root / "other-home"
+                self.assertEqual(
+                    engine.state_directory(other_home),
+                    other_home / ".local/state/iterm2-tmux-tree",
+                )
+            with patch.dict(os.environ, {"XDG_STATE_HOME": ""}):
+                self.assertEqual(
+                    engine.state_directory(resolved_home),
+                    resolved_home / ".local/state/iterm2-tmux-tree",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
