@@ -84,7 +84,7 @@ def main() -> None:
     action.add_argument("--uninstall", action="store_true")
     action.add_argument("--check", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--home", type=Path, default=None)
     parser.add_argument(
         "--profile",
         type=Path,
@@ -97,13 +97,16 @@ def main() -> None:
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from iterm2_tmux_tree import manage
         command = "check" if args.check else "uninstall" if args.uninstall else "install"
-        options = ["--home", str(args.home), "--component", "agy"]
+        home = args.home if args.home is not None else Path.home()
+        options = ["--home", str(home), "--component", "agy"]
         for profile in args.profile or []:
             options.extend(["--profile", str(profile)])
         options.append(command)
         if args.dry_run and command != "check":
             options.append("--dry-run")
         raise SystemExit(manage.main(options))
+    if args.dry_run or args.home is not None or args.profile:
+        parser.error("--dry-run, --home, and --profile require --install, --uninstall, or --check")
     try:
         data = json.load(sys.stdin)
     except (ValueError, OSError):

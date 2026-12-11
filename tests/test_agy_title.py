@@ -76,6 +76,24 @@ class TestAgyTitle(unittest.TestCase):
                     agy_title.main()
                 self.assertEqual(output.getvalue(), "agy\n")
 
+    def test_management_flags_without_action_exit_with_error_without_reading_stdin(self):
+        class ForbiddenStdin:
+            def read(self, *args, **kwargs):
+                raise AssertionError("stdin must not be read when management flags lack an action")
+
+        for argv in (
+            ["agy_title.py", "--dry-run"],
+            ["agy_title.py", "--home", "/tmp/synthetic-home"],
+            ["agy_title.py", "--profile", "/tmp/synthetic-profile"],
+        ):
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with patch("sys.argv", argv), patch("sys.stdin", ForbiddenStdin()), \
+                        contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                    agy_title.main()
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("require --install, --uninstall, or --check", stderr.getvalue())
+
 
 class TestAgyTitleInstallation(unittest.TestCase):
     def setUp(self):
