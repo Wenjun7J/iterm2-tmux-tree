@@ -344,7 +344,6 @@ def build_tree_snapshot(
 
     sessions_by_id: Dict[str, SessionNode] = {}
     windows_by_key: Dict[Tuple[str, str], WindowNode] = {}
-    window_notify_unread: Dict[Tuple[str, str], bool] = {}
 
     expected_splits = len(LIST_PANES_FIELDS) - 1
 
@@ -420,12 +419,10 @@ def build_tree_snapshot(
                 notify_unread=notify_unread,
             )
             windows_by_key[win_key] = window_node
-            window_notify_unread[win_key] = notify_unread
             session_node.windows.append(window_node)
         else:
             window_node.bell_flag = window_node.bell_flag or bell_flag
             window_node.notify_unread = window_node.notify_unread or notify_unread
-            window_notify_unread[win_key] = window_notify_unread[win_key] or notify_unread
 
         iterm_info = panes_map.get((sess_conn_id, pane_id)) or panes_map.get((None, pane_id))
         iterm_session_id = iterm_info[0] if iterm_info else None
@@ -434,8 +431,6 @@ def build_tree_snapshot(
         pane_unread = (
             (sess_conn_id, pane_id) in unread_set or (None, pane_id) in unread_set
         )
-        # Only propagate window-level bell/unread to non-focused panes unless no pane is focused.
-        window_has_alert = window_node.bell_flag or window_notify_unread[win_key]
 
         status, reason, is_working, _needs_attn = classify_pane_status(
             command=pane_command,
@@ -460,9 +455,8 @@ def build_tree_snapshot(
             status=status,
             status_reason=reason,
         )
-        # Track working separately via temporary attributes on pane status/reason before window rollup.
+        # Track working separately via a temporary attribute before window rollup.
         pane_node._is_working = is_working  # type: ignore[attr-defined]
-        pane_node._window_alert = window_has_alert  # type: ignore[attr-defined]
         window_node.panes.append(pane_node)
 
     # Sort windows/panes and roll up working & attention counts to Window and Session levels.
@@ -478,15 +472,12 @@ def build_tree_snapshot(
 
         for window_node in session_node.windows:
             window_node.panes.sort(key=lambda p: (p.pane_index, p.pane_id))
-            win_key = (session_node.session_id, window_node.window_id)
             win_working = 0
             pane_attention_count = 0
 
             for pane in window_node.panes:
                 is_working = bool(getattr(pane, "_is_working", False))
                 delattr(pane, "_is_working")
-                if hasattr(pane, "_window_alert"):
-                    delattr(pane, "_window_alert")
                 if is_working:
                     win_working += 1
                 if pane.status == NodeStatus.ATTENTION.value:
@@ -494,7 +485,7 @@ def build_tree_snapshot(
 
             window_is_focused = any(p.iterm_focused for p in window_node.panes)
             win_bell_or_notify = (not window_is_focused) and (
-                window_node.bell_flag or window_notify_unread.get(win_key, False)
+                window_node.bell_flag or window_node.notify_unread
             )
             # If an unfocused window has a tmux bell or agent-notify unread flag, mark it as needing attention
             # even when individual panes did not emit a separate iTerm2 bellCount delta.

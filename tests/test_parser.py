@@ -321,6 +321,24 @@ class TestParser(unittest.TestCase):
         self.assertEqual(win2.status, NodeStatus.ATTENTION.value)
         self.assertEqual(win2.attention_count, 1)
 
+    def test_multi_pane_window_merges_notify_unread_without_temporary_pane_attributes(self) -> None:
+        lines = [
+            _make_pane_line(window_id="@1", pane_id="%1", pane_index="1", notify_groups=""),
+            _make_pane_line(
+                window_id="@1",
+                pane_id="%2",
+                pane_index="2",
+                notify_groups='["agent-notify-1"]',
+            ),
+        ]
+        snap = build_tree_snapshot(lines, source="local-cli", now=1.0)
+        win = snap.sessions[0].windows[0]
+        self.assertTrue(win.notify_unread)
+        self.assertEqual(win.status, NodeStatus.ATTENTION.value)
+        self.assertEqual(win.attention_count, 1)
+        for pane in win.panes:
+            self.assertEqual([attr for attr in vars(pane) if attr.startswith("_")], [])
+
 
 if __name__ == "__main__":
     unittest.main()
