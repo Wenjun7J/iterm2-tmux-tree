@@ -295,6 +295,17 @@ If you prefer custom iTerm2 Key Bindings (**Settings → Keys → Key Bindings**
 
 ## Troubleshooting & Logs
 
+All iTerm2 windows share WebKit's HTTP/1.1 connection pool. Tree keeps up to four
+live event streams open so clicks and new sidebars can still connect. Additional
+sidebars receive a snapshot and reconnect after 500 ms until a stream is free.
+
+For local tmux clients, Tree matches the iTerm2 gateway tty to a control client
+before using the tmux CLI. Remote connections keep using the iTerm2 control channel.
+Window creation has a six-second deadline. If tmux creates a local window but
+iTerm2 misses its tab, Tree tries to reopen it. A second `Ctrl+b c` retries
+the same window while it is still current and missing. If the command times
+out before tmux returns a window ID, check the tree before trying again.
+
 To restart the running iTerm2 AutoLaunch daemon cleanly after updating code:
 
 ```bash
@@ -311,11 +322,28 @@ You can also view live script output inside iTerm2 under **Scripts → Manage �
 
 ## Development & Tests
 
-Run the unit test suite with standard Python (no virtual environment required):
+After each change, run the full regression suite locally from the repository root.
+For full coverage use macOS, Python 3.11+, Node.js, tmux and the Xcode Command Line Tools.
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+Check the test summary for skips, especially on other systems or when dependencies
+are missing. The suite uses private tmux sockets, temporary
+directories and offscreen WebViews. It does not need a running iTerm2 instance.
+
+| Regression test | Behavior protected |
+| --- | --- |
+| [WebKit](tests/test_webkit.py) | Eight sidebars load, accept clicks and display each other's updates using the real HTML and HTTP server. |
+| [Window workflows](tests/test_window_workflow.py) | With a real tmux control client and simulated iTerm2 tabs, switching sessions, opening a window and returning to keyboard navigation work together. A lost tab can be retried without creating duplicates. Switching away cancels the retry. |
+| [WebView](tests/test_webview.py) | Rapid clicks keep the last target through list reordering and request failure. Refreshes preserve inline edits. |
+| [Keyboard](tests/test_keyboard.py) | The modal filter releases on success, cancellation and errors. Prefix keys do not leak into the shell. |
+| [Notification flow](tests/test_notification_flow.py) | A notification activates its original pane and clears the unread state exactly once. |
+
+For a new bug, first reproduce the user action in the closest workflow test.
+Check the next action too, including focus, keyboard capture and window count
+where applicable.
 
 Optional native Codex integration check (requires local `codex` and `tmux`; no external model
 calls, real credentials, notifications or existing tmux sessions):
