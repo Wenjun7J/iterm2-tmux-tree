@@ -7,8 +7,9 @@ import json
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest.mock import patch
 
-from iterm2_tmux_tree.server import TreeHttpServer
+from iterm2_tmux_tree.server import MAX_SSE_STREAMS, TreeHttpServer
 
 
 async def _raw_http_request(
@@ -215,6 +216,31 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(forbid_code, 403, f"Expected 403 for Origin {bad_origin}")
 
+    async def test_stalled_action_is_cancelled_and_releases_following_actions(self) -> None:
+        lock = asyncio.Lock()
+
+        async def handle(payload):
+            async with lock:
+                if payload["action"] == "reorder_sessions":
+                    await asyncio.Event().wait()
+                return {"ok": True}
+
+        self.server._action_handler = handle
+        with patch("iterm2_tmux_tree.server.ACTION_TIMEOUT_SECONDS", 0.05):
+            with self.assertLogs("iterm2_tmux_tree.server", level="WARNING") as logs:
+                status, _, body = await _raw_http_request(
+                    self.server.port, "POST", "/api/action",
+                    b'{"action":"reorder_sessions"}', self._auth_header()
+                )
+            self.assertEqual(status, 504)
+            self.assertIn("timed out", json.loads(body)["error"])
+            self.assertIn("reorder_sessions", logs.output[0])
+            self.assertFalse(lock.locked())
+            status, _, _ = await _raw_http_request(
+                self.server.port, "POST", "/api/action", b'{"action":"activate"}', self._auth_header()
+            )
+            self.assertEqual(status, 200)
+
     async def test_sse_stream_requires_token_and_pushes_updates(self) -> None:
         unauth_code, _, _ = await _raw_http_request(self.server.port, "GET", "/api/events")
         self.assertEqual(unauth_code, 403)
@@ -242,6 +268,44 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def test_overflow_streams_release_http_slots_and_can_rejoin(self) -> None:
+        async def subscribe():
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.server.port)
+            self.addCleanup(writer.close)
+            writer.write((
+                f"GET /api/events?token={self.server.ui_token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.server.port}\r\n\r\n"
+            ).encode("ascii"))
+            await writer.drain()
+            headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=1)
+            self.assertIn(b"text/event-stream", headers)
+            self.assertTrue((await asyncio.wait_for(reader.readuntil(b"\n\n"), 1)).startswith(b"data: "))
+            return reader, writer
+
+        self.assertLessEqual(MAX_SSE_STREAMS, 4)
+        streams = [await subscribe() for _ in range(MAX_SSE_STREAMS)]
+        for seq in range(2):
+            self.server.update_state({"seq": seq})
+            status, headers, body = await asyncio.wait_for(_raw_http_request(
+                self.server.port, "GET", "/api/events", extra_headers=self._auth_header()
+            ), timeout=1)
+            self.assertEqual(status, 200)
+            self.assertIn("text/event-stream", headers)
+            self.assertIn("Connection: close", headers)
+            self.assertEqual(body, b'retry: 500\ndata: {"seq":%d}\n\n' % seq)
+            self.assertEqual(len(self.server._subscribers), MAX_SSE_STREAMS)
+
+        status, _, _ = await _raw_http_request(
+            self.server.port, "POST", "/api/action", b'{"action":"activate"}', self._auth_header()
+        )
+        self.assertEqual(status, 200)
+        streams[0][1].close()
+        await streams[0][1].wait_closed()
+        # Reclaim a slot without waiting for the 15-second heartbeat.
+        reader, _ = await subscribe()
+        self.server.update_state({"seq": 3})
+        self.assertEqual(await asyncio.wait_for(reader.readuntil(b"\n\n"), 1), b'data: {"seq":3}\n\n')
 
     async def test_stop_terminates_stuck_sse_clients_promptly(self) -> None:
         _reader, writer = await asyncio.open_connection("127.0.0.1", self.server.port)

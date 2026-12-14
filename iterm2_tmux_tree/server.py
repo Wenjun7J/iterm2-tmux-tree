@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 from http import HTTPStatus
 from pathlib import Path
@@ -13,6 +14,14 @@ from urllib.parse import parse_qs, urlsplit
 MAX_BODY_BYTES = 64 * 1024
 MAX_HEADER_BYTES = 16 * 1024
 SSE_KEEPALIVE_SECONDS = 15.0
+# All iTerm2 WebViews share six HTTP/1.1 connections to this origin. Leave
+# room for actions and for loading another sidebar even with many windows.
+MAX_SSE_STREAMS = 4
+# Allow the bridge's six-second deadline to fire first, and return an error
+# before the WebView aborts the request at eight seconds.
+ACTION_TIMEOUT_SECONDS = 7.0
+
+logger = logging.getLogger(__name__)
 
 ActionHandler = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 
@@ -48,7 +57,7 @@ class TreeHttpServer:
         }
         self._state_json: str = json.dumps(self._state, separators=(",", ":"))
         self._subscribers: Set[asyncio.Queue[str]] = set()
-        self._sse_writers: Set[asyncio.StreamWriter] = set()
+        self._sse_writers: Dict[asyncio.StreamWriter, asyncio.StreamReader] = {}
         self._server: Optional[asyncio.AbstractServer] = None
         self._port: int = 0
 
@@ -191,7 +200,7 @@ class TreeHttpServer:
                         writer, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Unauthorized."}
                     )
                     return
-                await self._serve_sse(writer)
+                await self._serve_sse(reader, writer)
                 return
             if method == "POST" and path == "/api/action":
                 await self._serve_action(writer, headers, body)
@@ -297,7 +306,15 @@ class TreeHttpServer:
             await self._send_json(writer, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing action field."})
             return
 
-        result = await self._action_handler(payload)
+        try:
+            result = await asyncio.wait_for(self._action_handler(payload), timeout=ACTION_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("Sidebar action timed out (action=%r)", payload["action"])
+            await self._send_json(
+                writer, HTTPStatus.GATEWAY_TIMEOUT,
+                {"ok": False, "error": "Action timed out. Check the tree before retrying."},
+            )
+            return
         status = HTTPStatus.OK if result.get("ok", True) else HTTPStatus.BAD_REQUEST
         await self._send_json(writer, status, result)
 
@@ -317,7 +334,19 @@ class TreeHttpServer:
         result = await self._notification_handler(payload)
         await self._send_json(writer, HTTPStatus.OK, result)
 
-    async def _serve_sse(self, writer: asyncio.StreamWriter) -> None:
+    async def _serve_sse(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # A closed WebView can still be waiting for the next heartbeat here.
+        live = sum(not r.at_eof() for r in self._sse_writers.values())
+        if live >= MAX_SSE_STREAMS:
+            # A finite event stream releases its HTTP slot immediately. EventSource
+            # reconnects after the retry interval and can then take a free slot.
+            await self._send_raw(
+                writer, HTTPStatus.OK,
+                f"retry: 500\ndata: {self._state_json}\n\n".encode("utf-8"),
+                "text/event-stream; charset=utf-8",
+            )
+            return
+
         headers = (
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -326,14 +355,14 @@ class TreeHttpServer:
             "\r\n"
         )
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=4)
-        self._sse_writers.add(writer)
+        self._sse_writers[writer] = reader
         self._subscribers.add(queue)
         try:
             writer.write(headers.encode("ascii"))
             writer.write(f"data: {self._state_json}\n\n".encode("utf-8"))
             await writer.drain()
 
-            while True:
+            while not reader.at_eof():
                 try:
                     data = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_SECONDS)
                 except asyncio.TimeoutError:
@@ -346,7 +375,7 @@ class TreeHttpServer:
                 await writer.drain()
         finally:
             self._subscribers.discard(queue)
-            self._sse_writers.discard(writer)
+            self._sse_writers.pop(writer, None)
 
     async def _send_json(
         self,

@@ -655,8 +655,6 @@
       let pendingSnapshotRender = false;
       let draggedSessKey = null;
       let lastVisibleItems = []; // [{ key, kind, parentKey, expandable, expanded, target, shortcut }]
-      let sse = null;
-      let fallbackTimer = null;
       const ACTION_TIMEOUT_MS = 8000;
       let actionSeq = 0;
       let lastActivateKey = "";
@@ -705,7 +703,6 @@
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), ACTION_TIMEOUT_MS);
         try {
-          // Unique query string avoids WebKit HTTP/1.1 POST serialization behind unrelated actions.
           const res = await fetch(`/api/action?_=${++actionSeq}`, {
             method: "POST",
             headers: {
@@ -1564,7 +1561,7 @@
         render();
       }
 
-      async function fetchTreeOnce() {
+      async function pollTree() {
         try {
           const res = await fetch("/api/tree", {
             cache: "no-store",
@@ -1572,36 +1569,29 @@
           });
           if (!res.ok) return;
           applySnapshot(await res.json());
-        } catch (_) {}
+        } catch (_) {
+          // Keep polling after transient failures in WebViews without EventSource.
+        } finally {
+          setTimeout(pollTree, 1000);
+        }
       }
 
       function connectEvents() {
-        if (sse) {
-          try { sse.close(); } catch (_) {}
-          sse = null;
-        }
         try {
-          sse = new EventSource(`/api/events?token=${encodeURIComponent(UI_TOKEN)}`);
+          // Every stream starts with the current snapshot, including short
+          // responses when other windows already occupy the streaming slots.
+          const sse = new EventSource(`/api/events?token=${encodeURIComponent(UI_TOKEN)}`);
           sse.onmessage = (ev) => {
             try {
               applySnapshot(JSON.parse(ev.data));
             } catch (_) {}
           };
           sse.onerror = () => {
-            if (sse) {
-              sse.close();
-              sse = null;
-            }
-            if (!fallbackTimer) {
-              fallbackTimer = setTimeout(() => {
-                fallbackTimer = null;
-                fetchTreeOnce();
-                connectEvents();
-              }, 2000);
-            }
+            // CONNECTING includes normal EOF. Honor the server's retry delay.
+            if (sse.readyState === EventSource.CLOSED) setTimeout(connectEvents, 2000);
           };
         } catch (_) {
-          fetchTreeOnce();
+          pollTree();
         }
       }
 
@@ -1737,7 +1727,6 @@
         sendAction({ action: "set_prefix_enabled", enabled: !nav.prefix_enabled });
       });
 
-      fetchTreeOnce();
       connectEvents();
     })();
   </script>

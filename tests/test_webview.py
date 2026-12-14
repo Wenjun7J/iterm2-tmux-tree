@@ -182,8 +182,8 @@ class FakeElement {
   querySelectorAll(sel) {
     const all = this._walk([]).slice(1);
     if (sel.startsWith(".")) {
-      const cls = sel.slice(1);
-      return all.filter((el) => el.classList.contains(cls));
+      const classes = sel.slice(1).split(".");
+      return all.filter(el => classes.every(cls => el.classList.contains(cls)));
     }
     const attrMatch = sel.match(/^\[data-row-key="(.+)"\]$/);
     if (attrMatch) {
@@ -236,6 +236,8 @@ global.window = {
 
 let lastEventSource = null;
 global.EventSource = class FakeEventSource {
+  static CONNECTING = 0;
+  static CLOSED = 2;
   constructor(url) {
     this.url = url;
     lastEventSource = this;
@@ -307,6 +309,62 @@ eval(scriptSrc);
 
 
 class TestWebViewParity(unittest.TestCase):
+    def test_rapid_clicks_keep_last_target_across_refresh_and_failed_request(self) -> None:
+        result = _run_node_harness(
+            """
+            pushSnap(payload);
+            const click = index => document.querySelectorAll(".window-row")[index].dispatch("click");
+            const calls = () => fetched.filter(f => f.url.startsWith("/api/action"))
+                                      .map(f => JSON.parse(f.opts.body));
+            const tick = () => new Promise(resolve => setImmediate(resolve));
+            let finish;
+            nextActionResponse = () => new Promise(resolve => { finish = resolve; });
+            click(0);
+            click(1);
+            click(2);
+            const inFlight = calls().length;
+            // A push replaces the DOM and changes row order while the first
+            // request is still pending. The last click must keep its identity.
+            payload.sessions.reverse();
+            pushSnap(payload);
+            nextActionResponse = () => ({ok: true});
+            finish({ok: false, error: "Action timed out"});
+            await tick();
+            const stillActivating = document.querySelectorAll(".activating").length;
+            click(0);
+            await tick();
+            return {inFlight, stillActivating, calls: calls()};
+            """,
+            _make_many_rows_snapshot().to_dict(),
+        )
+        self.assertEqual(result["inFlight"], 1)
+        self.assertEqual(result["stillActivating"], 0)
+        self.assertEqual(result["calls"], [
+            {"action": "activate", "connection_id": "local", "session_id": f"${i}",
+             "window_id": f"@{i + 1}", "pane_id": f"%{i + 1}"}
+            for i in (0, 2, 6)
+        ])
+
+    def test_short_stream_keeps_native_retry_and_does_not_issue_extra_get(self) -> None:
+        snap = _make_many_rows_snapshot().to_dict()
+        result = _run_node_harness("""
+const stream = lastEventSource;
+const timers = [];
+global.setTimeout = (fn, delay) => timers.push({fn, delay});
+pushSnap(payload);
+stream.readyState = EventSource.CONNECTING;
+stream.onerror();
+const reconnecting = timers.length;
+payload.sessions = [];
+pushSnap(payload);
+const rows = collectRows().length;
+stream.readyState = EventSource.CLOSED;
+stream.onerror();
+timers[0].fn();
+return {reconnecting, rows, newSource: stream !== lastEventSource, fetches: fetched.length};
+""", snap)
+        self.assertEqual(result, {"reconnecting": 0, "rows": 0, "newSource": True, "fetches": 0})
+
     def test_choose_tree_rows_and_shortcuts_match_daemon_past_10_and_ignore_status_pill(
         self,
     ) -> None:
