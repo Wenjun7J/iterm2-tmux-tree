@@ -100,6 +100,40 @@ class TestNotificationActivation(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("local", "%7"), bridge._unread_panes)
         self.assertFalse(any(c.startswith(("run-shell", "select-window")) for c in conn.commands))
 
+    async def test_verified_local_notification_avoids_stalled_control_channel_and_rechecks_uuid(self):
+        pane = FakeSession("pane", {"tmuxWindowPane": 7})
+        tab = FakeTab("tab", "local", "@7", [pane])
+        conn = self.connection("local", "a" * 32, pane)
+        conn.owning_session = FakeSession("gateway", {"tty": "/dev/ttys001"})
+        conn.async_send_command = AsyncMock(side_effect=AssertionError("Unexpected control command"))
+        server_id = "a" * 32
+        calls = []
+
+        async def run_local(args):
+            calls.append(args)
+            if args[0] == "list-clients":
+                return SEP.join(("/dev/ttys001", "1", "client", "$0", server_id, "9", "/tmp/tmux"))
+            return pane_output() if args[0] == "list-panes" else ""
+
+        bridge = TmuxTreeBridge(
+            object(), iterm2_module=FakeIterm2Module(FakeApp([FakeWindow([tab])]), [conn]),
+            local_run_fn=run_local,
+        )
+        result = await bridge.activate_notification(server_id=server_id, window_id="@7")
+        self.assertTrue(result["ok"])
+        self.assertIn(["select-window", "-t", "$0:@7"], calls)
+        calls.clear()
+
+        async def restart():
+            nonlocal server_id
+            server_id = "b" * 32
+
+        result = await bridge.activate_notification(server_id=server_id, window_id="@7", before_activate=restart)
+        self.assertFalse(result["ok"])
+        self.assertEqual([args[0] for args in calls], ["list-clients", "list-panes", "list-clients"])
+        self.assertEqual(len(pane.activated_calls), 1)
+        conn.async_send_command.assert_not_awaited()
+
     async def test_closed_requested_connection_does_not_fall_back_to_another_server(self):
         pane = FakeSession("pane", {"tmuxWindowPane": 7})
         conn = self.connection("local", "a" * 32, pane)

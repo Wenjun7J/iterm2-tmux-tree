@@ -786,7 +786,12 @@ class ItermKeyboardController:
                     return
 
             # Escape or any unrecognized key: cancel cleanly WITHOUT injecting characters into PTY.
-            logger.info("Cancelled Ctrl+b prefix on key=%r", key)
+            if ctrl and not alt and not shift and key == "c":
+                self._nav.set_flash("Cancelled. Release Ctrl before c to create a window.")
+            logger.info(
+                "Cancelled Ctrl+b prefix on key=%r (ctrl=%s, shift=%s, alt=%s)",
+                key, ctrl, shift, alt,
+            )
             await self.sync_filter_state()
             await self._broadcast_state()
             return

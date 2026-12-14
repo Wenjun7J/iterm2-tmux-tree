@@ -469,6 +469,7 @@ class TestKeyboardSafety(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertNotIn("create_window_in_current_session", events)
+        self.assertIn("Release Ctrl", nav.get_flash_message())
         self.assertIn("filter_exit", events)
         self.assertEqual(fake_it.already_subscribed_count, 0)
         self.assertEqual(fake_it.max_concurrent_filters, 1)
